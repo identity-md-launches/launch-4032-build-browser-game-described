@@ -6,13 +6,13 @@ import * as THREE from 'three';
 import type { Game, GameDefinition, InputState, Kit } from '../platform/kit/types';
 import { candleColour } from './candles';
 import { lyingAcross } from './course';
-import { GOLD_HEIGHT, MOON_HEIGHT } from './moons';
+import { GIANT_HEIGHT, GOLD_HEIGHT, MOON_HEIGHT } from './moons';
 import { Overlay, type Spot } from './overlay';
 import { Ride, type RideEvent } from './ride';
-import { ROUND, SLOT, clamp, distanceAt, ease, mix, rankFor, smooth } from './rules';
+import { ACTS, GIANT_MOON_TIME, ROUND, SLOT, clamp, distanceAt, ease, mix, rankFor, rankIndex, smooth } from './rules';
 import { RUG_FRONT } from './rug';
 import { createSound } from './sound';
-import { buildStage } from './stage';
+import { GIANT, buildStage } from './stage';
 
 type Scene = 'title' | 'riding' | 'thrown' | 'lasted';
 
@@ -21,22 +21,32 @@ const PARKED = -1.5;
 const PULLER_AT = RUG_FRONT - 0.85;
 /** How long the fall, or the cheering, is watched before the end screen. */
 const THROWN_SECONDS = 1.7;
-const LASTED_SECONDS = 1.9;
+const LASTED_SECONDS = 2.2;
+/** How long the giant takes to come down through the ceiling. */
+const GIANT_DROP = 0.42;
 
 const GRUMBLES = ['MINE!', 'LET GO!', 'THIS IS DRY CLEAN ONLY!', 'OFF MY RUG!', 'SHOES! SHOES!', 'IT WAS A GIFT!', 'GIMME!', 'I JUST VACUUMED!'];
+const HEAVES = ['HEAVE!', 'HO!', 'PULL, NIGEL!', 'WHO PINCHED ME?', 'MY BACK!', 'IS THIS PAID?', 'HEAVE-HO!', 'I SKIPPED LUNCH!'];
+const BOOMS = ['RUG. MINE.', 'TINY COWBOY.', 'GIVE. RUG.'];
 const AMAZED = ['HOW?!', 'EXCUSE ME?', 'UNHAND IT!', 'NO FAIR!'];
 const PAPER = [new THREE.Color(0xfff1cf), new THREE.Color(0xffffff), new THREE.Color(0xffd98a)];
 const GILT = [new THREE.Color(0xffb51f), new THREE.Color(0xffe27a), new THREE.Color(0xffffff)];
 const DUST = [new THREE.Color(0xd9b58a), new THREE.Color(0xb98f78)];
+const GO = new THREE.Color(0x7dffb0);
+const OUCH = new THREE.Color(0xff5a3c);
+const SUN = new THREE.Color(0xffd23f);
+const MOONLIGHT = new THREE.Color(0xffe9b8);
 const PARTY = [new THREE.Color(0x1fd65f), new THREE.Color(0xff2f3d), new THREE.Color(0xffd23f), new THREE.Color(0x47c8ff), new THREE.Color(0xffffff)];
 
 function setup(kit: Kit): Game {
   const stage = buildStage(kit);
-  const { scene, camera, rug, rider, puller, scraps } = stage;
+  const { scene, camera, rug, rider, puller, crowd, giant, rings, scraps } = stage;
   const sound = createSound(kit);
   const overlay = new Overlay(kit);
 
   let ride = new Ride(1);
+  // Behind the menu only the moons on the far side are hung: the others would swing past in front of the rider.
+  const menuMoons = ride.course.moons.filter((moon) => moon.x < -0.8);
   let mode: Scene = 'title';
   let clock = 0;
   let since = 0;
@@ -53,6 +63,13 @@ function setup(kit: Kit): Game {
   let hump = 0;
   let humpAt = 9;
   let grumble = 0;
+  let tumbled = 9; // seconds since they all went over backwards
+  let entered = 0; // seconds since this step of the round began
+  let landed = true; // the giant's feet are on the floor
+  let kick = 0; // widens the view for a moment
+  let tilt = 0; // and rolls it
+  let rankSeen = 0;
+  let warned = false; // the giant moon has been called
   let device: InputState['device'] = 'keyboard';
   // A thrown rider is on their own.
   const body = new THREE.Vector3();
@@ -73,36 +90,73 @@ function setup(kit: Kit): Game {
 
   const jolt = (amount: number) => { if (!kit.reducedMotion) shake = Math.max(shake, amount); };
 
+  /** Light where it happened, in the colour of what happened. */
+  const zap = (colour: THREE.Color, x: number, y: number, z: number, strength: number) => {
+    if (kit.reducedMotion) return;
+    stage.flash.color.copy(colour);
+    stage.flash.position.set(x, y, z);
+    stage.flash.intensity = Math.max(stage.flash.intensity, strength);
+  };
+  const punch = (amount: number) => { if (!kit.reducedMotion) kick = Math.max(kick, amount); };
+
   const react = (event: RideEvent) => {
+    const act = ACTS[ride.act];
     switch (event.kind) {
+      case 'act':
+        entered = 0;
+        overlay.yell(act.caption, '#ffd23f', 1.5, 2);
+        kit.hud.objective(act.goal);
+        sound.play('act', event.act);
+        zap(SUN, 0, 3, -5, 60);
+        punch(4);
+        landed = !act.giant;
+        for (const side of [-1, 1]) scraps.burst(side * 4.5, 4, -6, { count: 22, speed: 5, up: 4, size: 0.2, life: 1.6, fall: 5, colours: PARTY });
+        break;
       case 'grab': {
-        const y = event.gold ? GOLD_HEIGHT : MOON_HEIGHT;
+        const y = event.giant ? GIANT_HEIGHT : event.gold ? GOLD_HEIGHT : MOON_HEIGHT;
         scraps.burst(event.x, y, -0.2, { count: event.gold ? 26 : 12, speed: 4, up: 2.5, size: 0.17, life: 0.9, fall: 5, colours: event.gold ? GILT : PAPER });
-        overlay.points(event.combo >= 3 ? `+${event.points}  x${ride.multiplier}` : `+${event.points}`, onScreen(event.x, y, 0), event.gold);
+        overlay.points(event.combo >= 3 && !event.giant ? `+${event.points}  x${ride.multiplier}` : `+${event.points}`, onScreen(event.x, y, 0), event.gold);
         sound.play(event.gold ? 'gold' : 'grab', event.combo);
-        if (event.gold) overlay.yell('GOLD MOON!', '#ffd23f');
+        zap(event.gold ? SUN : MOONLIGHT, event.x, y - 0.4, 0.6, event.gold ? 34 : 14);
+        if (event.giant) {
+          overlay.yell('MOON GRABBED! +500', '#ffd23f', 1.2, 2);
+          for (const x of [-2.4, 0, 2.4]) scraps.burst(x, y, -0.4, { count: 44, speed: 7, up: 4, size: 0.26, life: 1.6, fall: 5, colours: GILT });
+          zap(SUN, 0, 4.4, -1, 45);
+          punch(8);
+          jolt(0.2);
+        } else if (event.gold) { overlay.yell('GOLD MOON!', '#ffd23f'); punch(2); }
         break;
       }
       case 'windup':
         sound.play('windup');
         if (ride.time < 7) overlay.yell('HOP!', '#ffd23f', 0.8);
-        if (grumble % 2 === 0) overlay.say(GRUMBLES[(grumble / 2) % GRUMBLES.length]);
+        if (act.giant) overlay.say(BOOMS[grumble % BOOMS.length]);
+        else if (ride.act > 0) overlay.say(HEAVES[grumble % HEAVES.length]);
+        else if (grumble % 2 === 0) overlay.say(GRUMBLES[(grumble / 2) % GRUMBLES.length]);
         grumble += 1;
         break;
       case 'yank':
         strike = 1;
         strikeSide = event.side;
-        hump = 0.55;
+        hump = 0.55 + ride.act * 0.16;
+        punch(2 + ride.act);
         humpAt = RUG_FRONT;
         if (event.dodged) {
           shock = 1;
           cheer = 1;
-          sound.play('trick');
-          overlay.yell('YOINK! +100', '#7dffb0');
+          tumbled = 0;
+          sound.play('trick', ride.act);
+          overlay.yell(`${act.hopped} +${event.points}`, '#7dffb0');
+          zap(GO, ride.x, 3.8, -2.6, 15);
+          rings.spread(ride.x, -3.6, 7 + ride.act * 2, GO, 0.5);
+          for (let i = 0; i <= ride.act; i += 1) scraps.burst(ride.x, 0.4, PULLER_AT - i * 2.4, { count: 8, speed: 5, up: 2.5, size: 0.18, life: 0.7, fall: 5, colours: DUST });
           overlay.say(AMAZED[ride.tricks % AMAZED.length], 0.9);
         } else {
-          sound.play('yank');
-          overlay.yell('YANK!', '#ff7a5c', 0.6);
+          sound.play('yank', ride.act);
+          overlay.yell(act.yank, '#ff7a5c', 0.6);
+          zap(OUCH, ride.x - event.side, 2, -2, 26 + ride.act * 6);
+          rings.spread(ride.x, 0, 5 + ride.act, OUCH, 0.35);
+          tilt = -event.side * (0.03 + ride.act * 0.012);
           jolt(0.16 + event.power * 0.05);
           if (event.power > 2.8) rider.pop(3.5);
         }
@@ -110,36 +164,45 @@ function setup(kit: Kit): Game {
       case 'hop':
         sound.play('hop');
         rider.pop(5);
+        rings.spread(ride.x, 0.3, 3, MOONLIGHT, 0.3);
         scraps.burst(ride.x, 0.3, 0.4, { count: 6, speed: 2.5, up: 1.2, size: 0.13, life: 0.5, fall: 3, colours: DUST });
         break;
       case 'land':
         sound.play('land');
         hump = Math.max(hump, 0.25);
         humpAt = 0.4;
+        rings.spread(ride.x, 0.3, 4.6, MOONLIGHT, 0.35);
+        punch(1);
         scraps.burst(ride.x, 0.2, 0.4, { count: 10, speed: 4, up: 1, size: 0.14, life: 0.5, fall: 3, colours: DUST });
         break;
       case 'crack':
         sound.play('crack');
-        overlay.yell('TIMBER!', '#ffd23f', 0.8);
+        overlay.yell(event.both ? 'DOUBLE TIMBER!' : 'TIMBER!', '#ffd23f', 0.8);
         break;
       case 'slam': {
         sound.play('slam');
         jolt(0.34);
-        const colour = candleColour(event.slot, event.side);
         const z = ride.distance - event.slot * SLOT;
-        for (const x of [event.side * 3.6, event.side * 1.6, -event.side * 0.1]) scraps.burst(x, 0.5, z, { count: 10, speed: 5, up: 4.5, size: 0.2, life: 0.9, fall: 13, colours: [colour] });
-        if (!kit.reducedMotion) { stage.flash.color.copy(colour); stage.flash.position.set(event.side * 1.5, 2, z); stage.flash.intensity = 90; }
+        for (const side of event.both ? [-1, 1] : [event.side]) {
+          const colour = candleColour(event.slot, side);
+          for (const x of [side * 3.6, side * 1.6, -side * 0.1]) scraps.burst(x, 0.5, z, { count: 10, speed: 5, up: 4.5, size: 0.2, life: 0.9, fall: 13, colours: [colour] });
+          rings.spread(side * 2, z, 9, colour, 0.6);
+          zap(colour, side * 1.5, 2, z, 90);
+        }
         break;
       }
       case 'bonk':
         sound.play('bonk');
         overlay.yell('BONK!', '#ff7a5c', 0.7);
+        zap(OUCH, ride.x, 1.6, 1, 60);
+        punch(6);
         jolt(0.4);
         rider.pop(6);
         lookBack = 0.7;
         break;
       case 'cleared':
         overlay.yell('HURDLED! +50', '#7dffb0', 0.8);
+        zap(GO, ride.x, 1.4, 0.4, 30);
         break;
       case 'slip':
         sound.play('slip');
@@ -152,7 +215,7 @@ function setup(kit: Kit): Game {
         mode = 'thrown';
         since = 0;
         sound.play('thrown');
-        overlay.yell('YEEEEET!', '#ff7a5c', 1.2);
+        overlay.yell('YEEEEET!', '#ff7a5c', 1.2, 2);
         body.set(ride.x + ride.lean * 0.7, 0.9, 0.2);
         flying.set(event.side * 2.2, 7.4, -1.5);
         bounced = 0;
@@ -164,7 +227,10 @@ function setup(kit: Kit): Game {
         mode = 'lasted';
         since = 0;
         sound.play('win');
-        overlay.yell('YEEEEHAW!', '#ffd23f', 1.7);
+        overlay.yell('YEEEEHAW! +500', '#ffd23f', 2, 2);
+        punch(8);
+        jolt(0.3);
+        rings.spread(ride.x, -4, 14, SUN, 0.8);
         overlay.say('MY RUG...', 1.8);
         for (const x of [-3, 0, 3]) scraps.burst(x, 4.5, -1.5, { count: 40, speed: 4, up: 4, size: 0.2, life: 3, fall: 2.6, colours: PARTY });
         rider.pop(8);
@@ -183,10 +249,11 @@ function setup(kit: Kit): Game {
       title: rank.title,
       reason: rank.reason,
       results: [
-        { label: 'Seconds on the rug', value: `${ride.time.toFixed(1)} of ${ROUND}` },
+        { label: 'Seconds on the rug', value: ride.time.toFixed(1) },
         { label: 'Paper moons', value: String(ride.moons) },
-        { label: 'Best moon streak', value: String(ride.bestCombo) },
         { label: 'Yanks hopped', value: String(ride.tricks) },
+        // The one line that sends a player straight back in.
+        ...(rank.next ? [{ label: `To ${rank.next}`, value: `${rank.missing} more` }] : []),
       ],
     });
   };
@@ -210,7 +277,9 @@ function setup(kit: Kit): Game {
     hump *= Math.exp(-1.6 * dt);
     humpAt += 13 * dt;
 
-    const buck = demo ? 0.24 : mode === 'riding' ? mix(0.18, 0.4, ride.progress) : 0.04;
+    tumbled += dt;
+    entered += dt;
+    const buck = demo ? 0.24 : mode === 'riding' ? mix(0.18, 0.62, ride.progress) : 0.04;
     const gone = mode === 'thrown' ? since : 0;
     const spent = mode === 'lasted' ? smooth(0.1, 0.6, since) : 0;
     const cloth = rug.pose;
@@ -237,11 +306,42 @@ function setup(kit: Kit): Game {
 
     // The butler.
     const front = across + rug.shiftAt(RUG_FRONT);
-    puller.group.position.set(mix(across + cloth.drag * 0.45, across, spent), 0, PULLER_AT + rugZ + spent * 1.3);
+    const pullerZ = PULLER_AT + rugZ + spent * 1.3;
+    puller.group.position.set(mix(across + cloth.drag * 0.45, across, spent), hopAt(pullerZ) * (1 - spent), pullerZ);
+    const speed = mode === 'thrown' ? 12 : pace;
+    const gloat = mode === 'thrown' ? smooth(0.3, 0.7, since) : 0;
     puller.update({
       time: clock, side: pullSide, charge, strike, shock: Math.min(1, shock * 1.4), down: spent,
-      gloat: mode === 'thrown' ? smooth(0.3, 0.7, since) : 0, speed: mode === 'thrown' ? 12 : pace,
-    }, front - puller.group.position.x, rug.heightAt(0, RUG_FRONT));
+      gloat, speed, hold: { x: front - puller.group.position.x, y: rug.heightAt(0, RUG_FRONT) + 0.05 - puller.group.position.y, z: 0.85, spread: 0.92 },
+    });
+
+    // His friends, and the giant on the end of the line.
+    const act = ACTS[demo ? 0 : ride.act];
+    crowd.update(dt, { time: clock, count: act.helpers, x: puller.group.position.x, z: pullerZ - 0.9, fan: camera.aspect < 0.85 ? 0.45 : 0.72, side: pullSide, charge, strike, tumbled, down: spent, gloat, speed, hopAt });
+    giant.group.visible = act.giant;
+    if (act.giant) {
+      // Off to one side, on the end of the left line, so he hides neither the moons nor the candles.
+      const z = crowd.tail.z - 2.1;
+      const x = Math.max(-3.7, crowd.tail.x - 0.2);
+      const drop = clamp(entered / GIANT_DROP, 0, 1);
+      if (drop >= 1 && !landed) {
+        landed = true;
+        sound.play('giant');
+        jolt(0.5);
+        punch(7);
+        rings.spread(x, z, 18, SUN, 0.7);
+        for (const side of [-1, 0, 1]) scraps.burst(x + side * 2, 0.4, z + 1, { count: 18, speed: 8, up: 4, size: 0.3, life: 1, fall: 7, colours: DUST });
+      }
+      // He goes flat on landing, and folds up to let the giant moon by.
+      let flat = Math.exp(-Math.max(0, entered - GIANT_DROP) * 7) * (drop >= 1 ? 0.35 : 0);
+      for (const moon of ride.course.moons) if (moon.giant) flat = Math.max(flat, 0.62 * smooth(4.5, 1.5, Math.abs(roll - moon.at - z)));
+      giant.group.scale.set(GIANT * (1 + flat * 0.5), GIANT * (1 - flat), GIANT);
+      giant.group.position.set(x, 11 * (1 - drop * drop) + hopAt(z) * 1.4 * (1 - spent), z);
+      giant.update({
+        time: clock * 0.8, side: pullSide, charge, strike, shock: tumbled < 1.2 ? 1 : 0, down: spent, gloat, speed: speed * 0.7,
+        hold: { x: crowd.tail.x - x, y: 1.9 - giant.group.position.y * 0.5, z: 1.5, spread: 0.6 },
+      });
+    }
 
     // The rider.
     const panic = demo ? 0.15 + strike * 0.5 : onRug ? clamp(smooth(0.5, 0.95, Math.abs(lean)) + strike * 0.5, 0, 1) : 0;
@@ -254,7 +354,7 @@ function setup(kit: Kit): Game {
         flying.y *= -0.32;
         flying.x *= 0.5;
         flying.z *= 0.5;
-        if (bounced === 0) { sound.play('splat'); overlay.yell('SPLAT!', '#ff7a5c', 0.8); jolt(0.4); scraps.burst(body.x, 0.2, body.z, { count: 26, speed: 5, up: 2.5, size: 0.17, life: 0.9, fall: 4, colours: DUST }); }
+        if (bounced === 0) { sound.play('splat'); overlay.yell('SPLAT!', '#ff7a5c', 0.8, 2); zap(OUCH, body.x, 1.5, body.z + 1, 40); rings.spread(body.x, body.z, 6, MOONLIGHT); jolt(0.4); scraps.burst(body.x, 0.2, body.z, { count: 26, speed: 5, up: 2.5, size: 0.17, life: 0.9, fall: 4, colours: DUST }); }
         bounced += 1;
         if (Math.abs(flying.y) < 0.8) flying.y = 0;
       }
@@ -273,7 +373,7 @@ function setup(kit: Kit): Game {
     }
     rider.update(dt, {
       lean, panic,
-      lookBack: clamp(lookBack * 2, 0, 1),
+      lookBack: mode === 'lasted' ? smooth(0.5, 0.9, since) : clamp(lookBack * 2, 0, 1),
       cheer: Math.max(cheer, mode === 'lasted' ? 1 : 0, ride.flying && mode === 'riding' ? 0.9 : 0),
       flail: mode === 'thrown' ? (bounced > 0 ? 0.22 * Math.exp(-since * 0.3) : 1) : 0,
       time: clock,
@@ -281,6 +381,18 @@ function setup(kit: Kit): Game {
   };
 
   let rollAtEnd = 0;
+
+  /** Everybody on foot jumps the fallen candles, one after another as the wax comes by. */
+  const hopAt = (z: number): number => {
+    if (mode === 'title') return 0;
+    let high = 0;
+    for (const fall of ride.course.falls) {
+      if (fall.state === 'standing') continue;
+      const off = (roll - fall.at - z) / 2.6;
+      if (Math.abs(off) < 1) high = Math.max(high, 1.9 * (1 - off * off));
+    }
+    return high;
+  };
 
   /** The menu view: the butler, the rug and the rider side on, to the right of the kit's panel or under it. */
   const beside = (tall: boolean): number => {
@@ -295,26 +407,34 @@ function setup(kit: Kit): Game {
     return 48;
   };
 
+  let big = 0;
   const look = (dt: number, snap: boolean) => {
     const tall = camera.aspect < 0.85;
     const across = mode === 'title' ? 0 : ride.x;
     // An upright phone sees little to the sides, so there the camera keeps closer to the rug.
     const follow = tall ? 0.85 : 0.65;
-    let fov = tall ? 66 : 52;
+    // The faster it goes the wider it looks, and every hit widens it for a moment.
+    const rush = kit.reducedMotion ? 0 : ride.progress * 5;
+    let fov = (tall ? 66 : 52) + rush + kick;
+    kick *= Math.exp(-6 * dt);
+    tilt *= Math.exp(-4 * dt);
+    // The last steps of the round are tall: look up a little to take the giant in.
+    big += ((mode === 'riding' && ACTS[ride.act].giant ? 1 : 0) - big) * ease(3, dt);
     if (mode === 'title') {
       fov = beside(tall);
     } else if (mode === 'riding') {
       // From over the rider's shoulder and a little to one side, so the hat never hides the butler.
-      eyeWanted.set(across * follow + (tall ? 1 : 1.7), tall ? 5.4 : 5.7, tall ? 8.2 : 7.3);
-      targetWanted.set(across * (follow + 0.1), tall ? 1.6 : 1.25, -3);
+      eyeWanted.set(across * follow + (tall ? 1 : 1.7), (tall ? 5.4 : 5.7) + big * 0.5, (tall ? 8.2 : 7.3) + big * 0.9);
+      targetWanted.set(across * (follow + 0.1), (tall ? 1.6 : 1.25) + big * 1.4, -3);
     } else if (mode === 'thrown') {
       const near = smooth(0.35, 1.2, since);
       eyeWanted.set(mix(across * follow, body.x + (tall ? 0 : 0.2), near), mix(5.4, tall ? 4.6 : 2.9, near), mix(7, body.z + (tall ? 6.5 : 5), near));
       targetWanted.set(mix(across * (follow + 0.1), body.x - (tall ? 0 : 1.7), near), mix(1.25, tall ? 4.6 : 0.9, near), mix(-3, body.z - (tall ? 0 : 1), near));
     } else {
-      fov = beside(tall);
-      // A little further round, to take in the butler on his back.
-      if (!tall) targetWanted.x -= 0.6;
+      // Over the rider's shoulder, to the right of the panel or under it: everybody who pulled is on his back.
+      fov = tall ? 66 : 52;
+      if (tall) { eyeWanted.set(PARKED + 0.7, 6.4, 8.6); targetWanted.set(PARKED, 5.6, -4); }
+      else { eyeWanted.set(PARKED - 1.3, 4.7, 7.2); targetWanted.set(PARKED - 3.1, 1.9, -4); }
     }
     const quick = snap ? 1 : ease(mode === 'riding' ? 7 : 4, dt);
     eye.lerp(eyeWanted, quick);
@@ -326,6 +446,7 @@ function setup(kit: Kit): Game {
       shake *= Math.exp(-8 * dt);
     }
     camera.lookAt(target);
+    if (mode === 'riding' && !kit.reducedMotion) camera.rotateZ(tilt - ride.lean * mix(0.02, 0.07, ride.progress));
     if (Math.abs(camera.fov - fov) > 0.05) { camera.fov += (fov - camera.fov) * quick; camera.updateProjectionMatrix(); }
   };
 
@@ -340,22 +461,31 @@ function setup(kit: Kit): Game {
     pose(dt);
     stage.flash.intensity *= Math.exp(-7 * dt);
     scraps.update(dt, pace);
+    rings.update(dt, pace);
+    stage.banners.update(roll, clock, mode === 'riding' && ACTS[ride.act].giant);
     stage.hall.update(roll, clock);
     const falls = mode === 'title' ? [] : ride.course.falls;
     stage.candles.update(roll, ride.time, clock, falls);
-    stage.moons.update(roll, clock, ride.course.moons);
+    stage.moons.update(roll, clock, mode === 'title' ? menuMoons : ride.course.moons);
     look(dt, snap);
-    sound.update(mode === 'riding' ? ride.progress : 0, mode === 'riding');
+    sound.update(mode === 'riding' ? ride.progress : 0, mode === 'riding', ride.act);
   };
 
   const hud = (dt: number) => {
     kit.hud.meter('grip', 'Grip', ride.grip);
+    const rank = rankFor(ride.score, false);
+    kit.hud.meter('rank', 'Next rank', rank.toNext);
+    const at = rankIndex(ride.score);
+    if (at > rankSeen) {
+      rankSeen = at;
+      if (mode === 'riding') { kit.hud.say(`${rank.title}!`, 1.6); sound.play('rank'); scraps.burst(ride.x, 2.2, 0.4, { count: 14, speed: 3.5, up: 4, size: 0.16, life: 0.9, fall: 6, colours: GILT }); }
+    }
     kit.hud.counter('moons', 'Moons', String(ride.moons));
     kit.hud.counter('time', 'Time', String(Math.ceil(ROUND - ride.time)));
     kit.hud.counter('score', 'Score', String(ride.score));
     overlay.draw(dt, {
       riding: mode === 'riding', time: ride.time, lean: ride.lean, charge: ride.pullCharge, pullSide: ride.pullSide, height: ride.height, device,
-      puller: onScreen(puller.grab.x, puller.grab.y + 1, puller.grab.z),
+      puller: ACTS[ride.act].giant ? onScreen(giant.grab.x + 1.2, giant.grab.y - 0.6, giant.grab.z) : onScreen(puller.grab.x, puller.grab.y + 1, puller.grab.z),
     });
   };
 
@@ -371,6 +501,15 @@ function setup(kit: Kit): Game {
       since = 0;
       ended = false;
       weight = 0;
+      tumbled = 9;
+      entered = 0;
+      landed = true;
+      kick = 0;
+      tilt = 0;
+      rankSeen = 0;
+      warned = false;
+      crowd.reset(0);
+      rings.clear();
       strike = 0;
       shock = 0;
       cheer = 0;
@@ -384,8 +523,8 @@ function setup(kit: Kit): Game {
       stage.flash.intensity = 0;
       scraps.clear();
       overlay.reset();
-      overlay.yell('RIDE!', '#ffd23f', 1);
-      kit.hud.objective('Stay on the rug');
+      overlay.yell(ACTS[0].caption, '#ffd23f', 1, 2);
+      kit.hud.objective(ACTS[0].goal);
       sound.play('go');
       show(0, true);
       hud(0);
@@ -396,6 +535,7 @@ function setup(kit: Kit): Game {
         weight = clamp(weight * Math.exp(-3.2 * dt) + input.look.x * 4, -1, 1);
         ride.step(dt, clamp(input.move.x + weight, -1, 1), input.pressed('jump') || input.pressed('primary'));
         for (const event of ride.events) react(event);
+        if (!warned && ride.time > GIANT_MOON_TIME - 1.3) { warned = true; overlay.yell('GIANT MOON! HOP!', '#ffd23f', 1.15, 2); }
       }
       show(dt);
       hud(dt);
@@ -422,6 +562,7 @@ function setup(kit: Kit): Game {
           combo: ride.combo,
           moons: ride.moons,
           tricks: ride.tricks,
+          butlers: mode === 'title' ? 1 : 1 + ACTS[ride.act].helpers + (ACTS[ride.act].giant ? 1 : 0),
         },
       };
     },

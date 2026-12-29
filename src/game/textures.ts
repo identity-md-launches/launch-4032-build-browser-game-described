@@ -182,8 +182,10 @@ export function wallSurface(kit: Kit): Surface {
 export function rugSurface(kit: Kit): Surface {
   const width = 512;
   const height = 1024;
-  const canvas = kit.canvas2d(width, height);
+  // Drawn at twice the size of these numbers, so the lettering is sharp right in front of the camera.
+  const canvas = kit.canvas2d(width * 2, height * 2);
   const ctx = pen(canvas);
+  ctx.scale(2, 2);
   ctx.clearRect(0, 0, width, height);
   const fringe = 54;
   ctx.fillStyle = '#c21f3a';
@@ -218,9 +220,19 @@ export function rugSurface(kit: Kit): Surface {
   lozenge(256, 512, 118, 212, '#e2552b');
   lozenge(256, 512, 74, 140, '#12776f');
   lozenge(256, 512, 36, 74, '#ffd35c');
-  for (const y of [226, 798]) {
-    for (const x of [140, 372]) { lozenge(x, y, 38, 54, '#17284f'); lozenge(x, y, 24, 36, '#ffd35c'); lozenge(x, y, 11, 18, '#c21f3a'); }
-    lozenge(256, y - 40 * Math.sign(512 - y), 26, 40, '#12776f');
+  // The name is woven in at both ends, each the right way up for whoever is looking from that end.
+  for (const end of [-1, 1]) {
+    ctx.save();
+    ctx.translate(256, end > 0 ? 797 : 227);
+    if (end < 0) ctx.rotate(Math.PI);
+    ctx.fillStyle = '#17284f';
+    ctx.fillRect(-168, -84, 336, 168);
+    ctx.strokeStyle = '#f6dca0';
+    ctx.lineWidth = 7;
+    ctx.strokeRect(-160, -76, 320, 152);
+    lettering(ctx, 'RUG', 0, -36, 292, 70, '#ffd35c');
+    lettering(ctx, 'RODEO', 0, 36, 292, 70, '#fff4d6');
+    ctx.restore();
   }
   // Threads: thin rows across the pile.
   for (let y = fringe; y < height - fringe; y += 4) { ctx.fillStyle = y % 8 === 0 ? 'rgba(0,0,0,0.12)' : 'rgba(255,255,255,0.05)'; ctx.fillRect(0, y, width, 2); }
@@ -232,6 +244,64 @@ export function rugSurface(kit: Kit): Surface {
     ctx.fillRect(i * 16 + 3, height - fringe - 4, 10, fringe + 4);
   }
   return { map: finish(canvas, true, false), bump: weave(kit, 32) };
+}
+
+/** One word drawn to fill a box exactly, whichever heavy face the browser has. */
+function lettering(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, width: number, height: number, colour: string): void {
+  ctx.save();
+  ctx.font = `900 ${height}px 'Arial Black', Impact, system-ui, sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const seen = ctx.measureText(text);
+  const tall = Math.max(1, seen.actualBoundingBoxAscent + seen.actualBoundingBoxDescent);
+  ctx.translate(x, y);
+  ctx.scale(width / Math.max(1, seen.width), (height * 0.86) / tall);
+  ctx.fillStyle = colour;
+  ctx.fillText(text, 0, (seen.actualBoundingBoxAscent - seen.actualBoundingBoxDescent) / 2);
+  ctx.restore();
+}
+
+/** The banner over the hall: the name in gold on red, between stripes. */
+export function bannerTexture(kit: Kit): THREE.CanvasTexture {
+  const canvas = kit.canvas2d(2048, 372);
+  const ctx = pen(canvas);
+  ctx.fillStyle = '#b3152f';
+  ctx.fillRect(0, 0, 2048, 372);
+  ctx.fillStyle = '#17284f';
+  ctx.fillRect(0, 0, 2048, 30);
+  ctx.fillRect(0, 342, 2048, 30);
+  ctx.fillStyle = '#ffd35c';
+  ctx.fillRect(0, 30, 2048, 10);
+  ctx.fillRect(0, 332, 2048, 10);
+  // A fat outline behind the letters, so they read from the far end of the hall.
+  for (const [dx, dy] of [[-12, 0], [12, 0], [0, -12], [0, 12], [10, 14]]) lettering(ctx, 'RUG RODEO', 1024 + dx, 186 + dy, 1560, 250, '#2a0f2b');
+  lettering(ctx, 'RUG RODEO', 1024, 186, 1560, 250, '#ffe27a');
+  for (const x of [118, 1930]) {
+    ctx.fillStyle = '#ffd35c';
+    ctx.beginPath();
+    for (let i = 0; i < 10; i += 1) {
+      const angle = (i / 10) * Math.PI * 2 - Math.PI / 2;
+      const r = i % 2 === 0 ? 74 : 32;
+      ctx.lineTo(x + Math.cos(angle) * r, 190 + Math.sin(angle) * r);
+    }
+    ctx.fill();
+  }
+  speckle(ctx, 2048, 372, 0.07, 97);
+  return finish(canvas, true, false);
+}
+
+/** A soft ring, for a splash of light on the floor. */
+export function ringTexture(kit: Kit): THREE.CanvasTexture {
+  const canvas = kit.canvas2d(256, 256);
+  const ctx = pen(canvas);
+  const glow = ctx.createRadialGradient(128, 128, 60, 128, 128, 127);
+  glow.addColorStop(0, 'rgba(255,255,255,0)');
+  glow.addColorStop(0.72, 'rgba(255,255,255,0.75)');
+  glow.addColorStop(0.84, 'rgba(255,255,255,1)');
+  glow.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, 256, 256);
+  return finish(canvas, true, false);
 }
 
 /** Rodeo shirt: a loud check. */

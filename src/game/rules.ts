@@ -23,8 +23,30 @@ export const GRAVITY = 19;
 /** The least height that carries the rider over a fallen candle and up to a gold moon. */
 export const CLEAR_HEIGHT = 0.22;
 
+/**
+ * The round gets sillier in steps, and every step is more of the same: more hands on the rug. Each one starts
+ * with its caption. yank is how hard they pull, and points for a hop go up by the same count.
+ */
+export interface Act { from: number; helpers: number; giant: boolean; caption: string; yank: string; hopped: string; goal: string }
+export const ACTS: Act[] = [
+  { from: 0, helpers: 0, giant: false, caption: 'RIDE!', yank: 'YANK!', hopped: 'YOINK!', goal: 'Stay on the rug' },
+  { from: 6.4, helpers: 2, giant: false, caption: 'HE BROUGHT FRIENDS!', yank: 'TRIPLE YANK!', hopped: 'TRIPLE YOINK!', goal: 'Stay on: 3 butlers' },
+  { from: 12, helpers: 5, giant: false, caption: 'BUTLER CONGA!', yank: 'CONGA YANK!', hopped: 'CONGA YOINK!', goal: 'Stay on: 6 butlers' },
+  { from: 18, helpers: 9, giant: false, caption: 'TOO MANY BUTLERS!', yank: 'MEGA YANK!', hopped: 'MEGA YOINK!', goal: 'Stay on: 10 butlers' },
+  { from: 23.6, helpers: 9, giant: true, caption: 'GIANT BUTLER!', yank: 'GIGA YANK!', hopped: 'GIGA YOINK!', goal: 'Stay on: 1 giant' },
+];
+export const actAt = (time: number): number => {
+  let found = 0;
+  for (let i = 0; i < ACTS.length; i += 1) if (time >= ACTS[i].from) found = i;
+  return found;
+};
+/** The last thing in the round: one moon as wide as the rug's whole path. */
+export const GIANT_MOON_TIME = 29.2;
+export const GIANT_MOON_POINTS = 500;
+export const FINISH_POINTS = 500;
+
 const START_SPEED = 8;
-const SPEED_GAIN = 1 / 6;
+const SPEED_GAIN = 0.28;
 
 export const speedAt = (time: number): number => START_SPEED + SPEED_GAIN * time;
 export const distanceAt = (time: number): number => START_SPEED * time + (SPEED_GAIN / 2) * time * time;
@@ -54,19 +76,33 @@ interface Rank { from: number; title: string; thrown: string; lasted: string }
 
 const RANKS: Rank[] = [
   { from: 0, title: 'Carpet Burn', thrown: 'You met the floor. The floor won.', lasted: 'You held on with your face, but you held on.' },
-  { from: 200, title: 'Human Doormat', thrown: 'Everyone in the ballroom has now wiped their feet on you.', lasted: 'You lasted the whole ride. Nobody is sure how.' },
-  { from: 600, title: 'Bath Mat Bandit', thrown: 'Slippery when wet, and also when dry.', lasted: 'Damp, dizzy and still on the rug.' },
-  { from: 1300, title: 'Shag Wrangler', thrown: 'You had it by the tassels. Then it had you.', lasted: 'The rug respects you. The butler does not.' },
-  { from: 2400, title: 'Loom Desperado', thrown: 'A legend, briefly. The rug has moved on.', lasted: 'Wanted in nine ballrooms for being too comfortable.' },
-  { from: 3500, title: 'Tassel Tycoon', thrown: 'So many moons. So little rug.', lasted: 'Pockets full of moon, seat full of splinters.' },
-  { from: 4600, title: 'Rug Whisperer', thrown: '', lasted: 'You whispered. The rug listened. The butler cried.' },
+  { from: 300, title: 'Human Doormat', thrown: 'Everyone in the ballroom has now wiped their feet on you.', lasted: 'You lasted the whole ride. Nobody is sure how.' },
+  { from: 900, title: 'Bath Mat Bandit', thrown: 'Slippery when wet, and also when dry.', lasted: 'Damp, dizzy and still on the rug.' },
+  { from: 1800, title: 'Shag Wrangler', thrown: 'You had it by the tassels. Then it had you.', lasted: 'The rug respects you. The butler does not.' },
+  { from: 3200, title: 'Loom Desperado', thrown: 'A legend, briefly. The rug has moved on.', lasted: 'Wanted in nine ballrooms for being too comfortable.' },
+  { from: 5200, title: 'Tassel Tycoon', thrown: 'So many moons. So little rug.', lasted: 'Pockets full of moon, seat full of splinters.' },
+  { from: 8000, title: 'Rug Whisperer', thrown: 'You whispered. The rug whispered back: bye.', lasted: 'You whispered. The rug listened. The butler cried.' },
 ];
 
-/** The rank for a score. The last one is kept for a rider who also lasted the round. */
-export function rankFor(score: number, lasted: boolean): { title: string; reason: string } {
-  let found = RANKS[0];
-  for (const rank of RANKS) {
-    if (score >= rank.from && (lasted || rank.thrown !== '')) found = rank;
-  }
-  return { title: found.title, reason: lasted ? found.lasted : found.thrown };
+/** Which rank a score has reached, counted from the worst. Nothing but the score decides it, so more points are never a worse rank. */
+export function rankIndex(score: number): number {
+  let found = 0;
+  for (let i = 0; i < RANKS.length; i += 1) if (score >= RANKS[i].from) found = i;
+  return found;
+}
+
+export interface Standing { title: string; reason: string; next: string; missing: number; toNext: number }
+
+/** The rank for a score, and how far off the next one is (0 to 1, with its name and the points missing). */
+export function rankFor(score: number, lasted: boolean): Standing {
+  const at = rankIndex(score);
+  const rank = RANKS[at];
+  const above = at + 1 < RANKS.length ? RANKS[at + 1] : null;
+  return {
+    title: rank.title,
+    reason: lasted ? rank.lasted : rank.thrown,
+    next: above ? above.title : '',
+    missing: above ? above.from - score : 0,
+    toNext: above ? (score - rank.from) / (above.from - rank.from) : 1,
+  };
 }

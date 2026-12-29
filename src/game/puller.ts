@@ -20,6 +20,8 @@ export interface PullerMood {
   gloat: number;
   /** Metres per second of the hall, for the legs. */
   speed: number;
+  /** What he holds, from where he stands: the front of the rug, or the last butler's waist. */
+  hold: { x: number; y: number; z: number; spread: number };
 }
 
 /** He is a big butler: tall enough to be seen over the hat. */
@@ -46,7 +48,8 @@ export class Puller {
   private readonly b = new THREE.Vector3();
   private readonly c = new THREE.Vector3();
 
-  constructor(kit: Kit) {
+  /** size 1.28 is a big butler, seen over the hat. The giant is the same man, larger. */
+  constructor(kit: Kit, private readonly size = SIZE) {
     const cloth = weave(kit, 44);
     const pores = lumps(kit, 51, 14);
     this.skin = new THREE.MeshStandardMaterial({ map: mottled(kit, '#ffffff', 0.05, 52), color: CALM, bumpMap: pores, bumpScale: 0.5, roughness: 0.45 });
@@ -55,7 +58,7 @@ export class Puller {
     const dark = new THREE.MeshStandardMaterial({ map: mottled(kit, '#1b1424', 0.08, 55), bumpMap: pores, bumpScale: 0.3, roughness: 0.3 });
     const tie = new THREE.MeshStandardMaterial({ map: mottled(kit, '#ff3f6c', 0.08, 56), bumpMap: cloth, bumpScale: 0.4, roughness: 0.6 });
 
-    this.group.scale.setScalar(SIZE);
+    this.group.scale.setScalar(size);
     this.group.add(this.tilt);
     // He faces the rider: +z.
     const chest = part(this.tilt, new THREE.CylinderGeometry(0.36, 0.3, 0.95, 20), tails, 0, 1.35, 0);
@@ -95,7 +98,7 @@ export class Puller {
     }
   }
 
-  update(mood: PullerMood, rugFrontX: number, rugFrontY: number): void {
+  update(mood: PullerMood): void {
     const t = mood.time;
     const strain = Math.max(mood.charge, mood.strike);
     const swing = mood.side * (mood.charge * 0.5 - mood.strike * 0.15);
@@ -120,7 +123,7 @@ export class Puller {
       a.set(side * 0.36, 1.68, -0.3 * strain).applyEuler(this.tilt.rotation);
       a.y += this.tilt.position.y;
       if (mood.down > 0.5) b.set(side * 0.95, 0.2 + Math.sin(t * 5 + i) * 0.08, -1.2);
-      else b.set((rugFrontX + side * 0.92) / SIZE, (rugFrontY + 0.05) / SIZE, 0.85 / SIZE);
+      else b.set((mood.hold.x + side * mood.hold.spread) / this.size, mood.hold.y / this.size, mood.hold.z / this.size);
       stretch(this.arms[i], a, b);
       this.hands[i].position.copy(b);
 

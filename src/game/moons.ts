@@ -6,9 +6,14 @@ import { CEILING } from './hall';
 import { clamp } from './rules';
 import { lumps, mottled } from './textures';
 
-const POOL = 16;
+const POOL = 30;
 export const MOON_HEIGHT = 2.55;
 export const GOLD_HEIGHT = 3.75;
+export const GIANT_HEIGHT = 4.7;
+const GIANT_SIZE = 4.6;
+/** Moons get bigger as the round goes on: this is how much, at the end of the hall. */
+const SWELL = 0.45;
+const HALL_RUN = 360;
 const PAPER = new THREE.Color(0xfff1cf);
 const GOLD = new THREE.Color(0xffb51f);
 
@@ -42,11 +47,11 @@ export function buildMoons(kit: Kit): Moons {
         const z = distance - moon.at;
         if (z > 2.4 || z < -72 || moon.state === 'grabbed') continue;
         const swing = Math.sin(clock * 2.2 + moon.at) * 0.16;
-        const y = moon.gold ? GOLD_HEIGHT : MOON_HEIGHT;
+        const y = moon.giant ? GIANT_HEIGHT : moon.gold ? GOLD_HEIGHT : MOON_HEIGHT;
         // One that was missed folds away before it can fill the camera.
-        const size = (moon.gold ? 1.3 : 1.05) * clamp((2.4 - z) / 1.6, 0.001, 1);
+        const size = (moon.giant ? GIANT_SIZE : (moon.gold ? 1.3 : 1.05) * (1 + (SWELL * moon.at) / HALL_RUN)) * clamp((2.4 - z) / 1.6, 0.001, 1);
         place.position.set(moon.x + swing * 0.5, y, z);
-        place.rotation.set(0, Math.sin(clock * 1.4 + moon.at * 2) * 0.5, swing + 0.2);
+        place.rotation.set(0, Math.sin(clock * 1.4 + moon.at * 2) * (moon.giant ? 0.15 : 0.5), swing + 0.2);
         place.scale.setScalar(size);
         place.updateMatrix();
         paper.setMatrixAt(i, place.matrix);
@@ -54,7 +59,7 @@ export function buildMoons(kit: Kit): Moons {
         paper.setColorAt(i, moon.gold ? GOLD : PAPER);
         line.position.set(moon.x + swing * 0.5, y + 0.6 * size, z);
         line.rotation.set(0, 0, swing * 0.1);
-        line.scale.set(1, CEILING - y, 1);
+        line.scale.set(moon.giant ? 4 : 1, Math.max(0.1, CEILING - y - 0.6 * size), moon.giant ? 4 : 1);
         line.updateMatrix();
         string.setMatrixAt(i, line.matrix);
         i += 1;

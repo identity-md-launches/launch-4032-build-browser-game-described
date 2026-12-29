@@ -74,7 +74,7 @@ export function buildCandles(kit: Kit): Candles {
         const pair = Math.floor(i / 2);
         const slot = first + ((((pair - first) % PAIRS) + PAIRS) % PAIRS);
         const side = i % 2 === 0 ? -1 : 1;
-        const fall = falls.find((one) => one.slot === slot && one.side === side);
+        const fall = falls.find((one) => one.slot === slot && (one.both || one.side === side));
         const over = fall ? toppled(fall, time) : 0;
         const z = distance - slot * SLOT;
         base.position.set(side * CANDLE_X, over * CANDLE_RADIUS, z);

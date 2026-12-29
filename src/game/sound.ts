@@ -2,12 +2,12 @@
 // everything that happens. All of it goes to the kit's output, which looks after volume, mute and pause.
 import type { Kit } from '../platform/kit/types';
 
-export type Noise = 'grab' | 'gold' | 'windup' | 'yank' | 'trick' | 'hop' | 'land' | 'crack' | 'slam' | 'bonk' | 'slip' | 'saved' | 'thrown' | 'splat' | 'laugh' | 'win' | 'go';
+export type Noise = 'grab' | 'gold' | 'windup' | 'yank' | 'trick' | 'hop' | 'land' | 'crack' | 'slam' | 'bonk' | 'slip' | 'saved' | 'thrown' | 'splat' | 'laugh' | 'win' | 'go' | 'act' | 'giant' | 'rank';
 
 export interface Sound {
   play(noise: Noise, amount?: number): void;
-  /** Keeps the band playing. energy 0 is the menu, 1 the last second of a round. lead turns the fiddle and banjo up. */
-  update(energy: number, playing: boolean): void;
+  /** Keeps the band playing. energy 0 is the menu, 1 the last second of a round. act is which step of it, and each step moves the whole band up in pitch. */
+  update(energy: number, playing: boolean, act: number): void;
 }
 
 const note = (steps: number): number => 196 * Math.pow(2, steps / 12);
@@ -93,30 +93,36 @@ export function createSound(kit: Kit): Sound {
   };
 
   let step = 0;
+  let lift = 0;
+  const sung = (steps: number): number => note(steps + lift);
   let nextAt = 0;
   const strike = (at: number, beat: number, energy: number, playing: boolean) => {
     const eighth = step % 32;
     if (eighth % 2 === 0) {
       const root = BASS[(eighth / 2) % 16];
-      tone('triangle', note(root - 24) * 1.03, note(root - 24), at, beat * 0.8, 0.5, band);
+      tone('triangle', sung(root - 24) * 1.03, sung(root - 24), at, beat * 0.8, 0.5, band);
       rush('lowpass', 160, 60, at, 0.09, playing ? 0.7 : 0.25, band);
     } else {
       rush('bandpass', 2400, 1700, at, 0.05, playing ? 0.32 : 0.1, band);
-      for (const chord of [4, 7, 12]) tone('sawtooth', note(chord), note(chord), at, 0.06, 0.05, band);
+      for (const chord of [4, 7, 12]) tone('sawtooth', sung(chord), sung(chord), at, 0.06, 0.05, band);
+      // From the conga on there is a cowbell, and with the giant his boots.
+      if (playing && lift >= 2) tone('square', eighth % 4 === 1 ? 845 : 640, eighth % 4 === 1 ? 840 : 635, at, 0.08, 0.07, band);
     }
+    if (playing && lift >= 4 && eighth % 4 === 0) tone('sine', 95, 34, at, 0.24, 0.8, band);
     const pitch = TUNE[eighth];
-    if (pitch !== null) pluck(note(pitch + 12), at, playing ? 0.24 : 0.12);
+    if (pitch !== null) pluck(sung(pitch + 12), at, playing ? 0.24 : 0.12);
     // The tune doubles up an octave higher once the ride gets silly.
-    if (playing && energy > 0.5 && pitch !== null) pluck(note(pitch + 24), at + beat * 0.25, 0.1);
+    if (playing && energy > 0.5 && pitch !== null) pluck(sung(pitch + 24), at + beat * 0.25, 0.1);
     if (playing && energy > 0.75 && eighth % 4 === 3) rush('highpass', 5000, 7000, at + beat * 0.25, 0.04, 0.2, band);
   };
 
   let streak = 0;
   return {
-    update(energy, playing) {
+    update(energy, playing, act) {
+      lift = playing ? act : 0;
       const now = ctx.currentTime;
       if (nextAt < now) nextAt = now + 0.05;
-      const beat = 60 / (playing ? 132 + energy * 52 : 104) / 2;
+      const beat = 60 / (playing ? 132 + energy * 68 : 104) / 2;
       while (nextAt < now + 0.14) { strike(nextAt, beat, energy, playing); nextAt += beat; step += 1; }
     },
     play(noise, amount = 0) {
@@ -126,6 +132,20 @@ export function createSound(kit: Kit): Sound {
           streak = 0;
           step = 0;
           voice([330, 300, 620, 560], now, 0.55, 0.9, [700, 1900]);
+          break;
+        case 'act':
+          // A fanfare, one step higher each time.
+          [0, 0, 7, 12].forEach((s, i) => { for (const part of [0, 4]) tone('sawtooth', sung(s + part), sung(s + part), now + [0, 0.09, 0.18, 0.3][i], i === 3 ? 0.4 : 0.1, 0.16); });
+          voice([260, 420, 380], now + 0.1, 0.5, 0.7, [600, 1300]);
+          rush('highpass', 4000, 8000, now + 0.3, 0.35, 0.25);
+          break;
+        case 'giant':
+          tone('sine', 90, 24, now, 0.8, 1);
+          rush('lowpass', 900, 60, now, 0.6, 1);
+          voice([70, 95, 80, 60], now + 0.15, 1, 1, [300, 700]);
+          break;
+        case 'rank':
+          [12, 16, 19, 24].forEach((s, i) => tone('triangle', sung(s), sung(s), now + i * 0.06, 0.2, 0.22));
           break;
         case 'grab':
         case 'gold': {
@@ -141,13 +161,17 @@ export function createSound(kit: Kit): Sound {
           tone('sine', 90, 260, now, 0.78, 0.16);
           break;
         case 'yank':
+          // More hands, more grunt.
+          for (let i = 0; i < amount; i += 1) voice([300 - i * 45, 480 - i * 60, 240 - i * 30], now + 0.03 + i * 0.035, 0.3, 0.26, [500 + i * 90, 1200]);
           rush('bandpass', 500, 3600, now, 0.2, 0.9);
           tone('square', 320, 70, now, 0.2, 0.3);
           voice([420, 700, 360], now + 0.04, 0.34, 0.5, [800, 1500]);
           break;
         case 'trick':
           rush('bandpass', 900, 5200, now, 0.18, 0.7);
-          [0, 4, 7, 12, 16].forEach((s, i) => tone('square', note(s + 12), note(s + 12), now + 0.06 + i * 0.055, 0.14, 0.14));
+          [0, 4, 7, 12, 16].forEach((s, i) => tone('square', note(s + 12 + amount), note(s + 12 + amount), now + 0.06 + i * 0.055, 0.14, 0.14));
+          // And down they go, one after another.
+          for (let i = 0; i < amount * 2; i += 1) tone('sine', 210 - i * 12, 70, now + 0.24 + i * 0.055, 0.1, 0.4);
           break;
         case 'hop':
           tone('sine', 210, 620, now, 0.24, 0.4);

@@ -7,12 +7,15 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import type { Kit } from '../platform/kit/types';
 import { ballroomLight } from './build';
+import { buildBanners, type Banners } from './banner';
 import { buildCandles, type Candles } from './candles';
+import { Crowd } from './crowd';
 import { buildHall, type Hall } from './hall';
 import { buildMoons, type Moons } from './moons';
 import { Scraps } from './particles';
 import { Puller } from './puller';
 import { Rider } from './rider';
+import { Rings } from './rings';
 import { Rug } from './rug';
 
 /**
@@ -34,6 +37,9 @@ const CAP = {
     }`,
 };
 
+/** Tall enough that his head is up among the chandeliers. */
+export const GIANT = 2.65;
+
 export interface Stage {
   scene: THREE.Scene;
   camera: THREE.PerspectiveCamera;
@@ -43,8 +49,13 @@ export interface Stage {
   rug: Rug;
   rider: Rider;
   puller: Puller;
+  /** The butler's friends, and the big one. */
+  crowd: Crowd;
+  giant: Puller;
+  banners: Banners;
+  rings: Rings;
   scraps: Scraps;
-  /** Lit from the side when a candle slams, green or red. */
+  /** One lamp for everything that hits or is grabbed, in the colour of what it was. */
   flash: THREE.PointLight;
   render(renderer: THREE.WebGLRenderer): void;
 }
@@ -88,14 +99,18 @@ export function buildStage(kit: Kit): Stage {
   const rug = new Rug(kit);
   const rider = new Rider(kit);
   const puller = new Puller(kit);
-  const scraps = new Scraps(kit);
-  scene.add(hall.group, candles.group, moons.group, rug.mesh, rider.group, puller.group, scraps.mesh);
+  const crowd = new Crowd(kit);
+  const giant = new Puller(kit, GIANT);
+  const banners = buildBanners(kit);
+  const rings = new Rings(kit);
+  const scraps = new Scraps(kit, 340);
+  scene.add(hall.group, candles.group, moons.group, rug.mesh, rider.group, puller.group, crowd.group, giant.group, banners.group, rings.group, scraps.mesh);
 
   let composer: EffectComposer | null = null;
   const sized = new THREE.Vector2();
   let composedAt = '';
   return {
-    scene, camera, hall, candles, moons, rug, rider, puller, scraps, flash,
+    scene, camera, hall, candles, moons, rug, rider, puller, crowd, giant, banners, rings, scraps, flash,
     render(renderer) {
       if (kit.quality === 'low') { renderer.render(scene, camera); return; }
       renderer.getDrawingBufferSize(sized);

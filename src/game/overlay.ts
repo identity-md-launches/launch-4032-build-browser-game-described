@@ -9,7 +9,8 @@ const GOLD = '#ffd23f';
 /** The kit's own face, which its page carries, then whatever is heavy and near. */
 const FACE = "Rubik, ui-rounded, 'Arial Black', system-ui, sans-serif";
 
-interface Shout { text: string; colour: string; age: number; life: number }
+/** weight 2 is a new step of the round and is lettered larger; a lighter shout does not cut a heavier one short. */
+interface Shout { text: string; colour: string; age: number; life: number; weight: number }
 interface Floater { text: string; colour: string; x: number; y: number; age: number }
 /** A point in the view, in the pixels of the overlay. */
 export interface Spot { x: number; y: number }
@@ -53,7 +54,10 @@ export class Overlay {
   }
 
   say(text: string, seconds = 1.3): void { this.speech = { text, age: 0, life: seconds }; }
-  yell(text: string, colour = CREAM, seconds = 0.9): void { this.shout = { text, colour, age: 0, life: seconds }; }
+  yell(text: string, colour = CREAM, seconds = 0.9, weight = 0): void {
+    if (this.shout && weight < this.shout.weight && this.shout.age < this.shout.life) return;
+    this.shout = { text, colour, age: 0, life: seconds, weight };
+  }
   points(text: string, at: Spot, gold: boolean): void {
     if (this.floaters.length > 4) this.floaters.shift();
     this.floaters.push({ text, colour: gold ? GOLD : CREAM, x: at.x, y: at.y, age: 0 });
@@ -113,7 +117,7 @@ export class Overlay {
     if (!shout) return;
     shout.age += dt;
     if (shout.age > shout.life) { this.shout = null; return; }
-    let size = big;
+    let size = shout.weight > 1 ? Math.round(big * 1.35) : big;
     ctx.font = `900 ${size}px ${FACE}`;
     const wide = ctx.measureText(shout.text).width;
     const most = (room.right - room.left) * 0.9;
