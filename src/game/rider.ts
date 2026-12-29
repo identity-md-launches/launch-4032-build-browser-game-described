@@ -2,8 +2,12 @@
 import * as THREE from 'three';
 import type { Kit } from '../platform/kit/types';
 import { googlyEye, limb, part, stretch, type Eye } from './build';
-import { ease, mix } from './rules';
+import { clamp, ease, mix } from './rules';
+import { crescentShape } from './moons';
 import { lumps, mottled, plaidTexture, weave } from './textures';
+
+/** As many moons as fit on one back. */
+const MOST_MOONS = 12;
 
 export interface RiderMood {
   lean: number;
@@ -30,6 +34,13 @@ export class Rider {
   private readonly thighs: THREE.Mesh[] = [];
   private readonly shins: THREE.Mesh[] = [];
   private readonly boots: THREE.Group[] = [];
+  private readonly loot: THREE.InstancedMesh;
+  private readonly sticker = new THREE.Object3D();
+  private worn = 0;
+  private grabbed = 0;
+  private stuck = 1; // seconds since the last one stuck
+  private squash = 0;
+  private squashSpeed = 0;
   private hatLift = 0;
   private hatSpeed = 0;
   private readonly a = new THREE.Vector3();
@@ -76,6 +87,17 @@ export class Rider {
       ear.scale.x = 0.6;
     }
 
+    // The moons that are grabbed stick to the shirt, on the side the player sees.
+    this.loot = new THREE.InstancedMesh(
+      crescentShape(true),
+      new THREE.MeshStandardMaterial({ map: mottled(kit, '#fff6dd', 0.05, 49), bumpMap: pores, bumpScale: 1, roughness: 0.75, emissive: 0xffe9b8, emissiveIntensity: 0.3 }),
+      MOST_MOONS,
+    );
+    this.loot.count = 0;
+    this.loot.castShadow = true;
+    this.loot.frustumCulled = false;
+    this.body.add(this.loot);
+
     this.hat.position.y = 0.28;
     this.head.add(this.hat);
     const brim = new THREE.RingGeometry(0.2, 0.78, 36, 5);
@@ -106,7 +128,53 @@ export class Rider {
   /** The hat leaves the head by itself when the rider goes up or down in a hurry. */
   pop(speed: number): void { this.hatSpeed = Math.max(this.hatSpeed, speed); }
 
+  /** Knocks the rider flat (above zero) or long and thin (below): they spring back like jelly. */
+  squeeze(speed: number): void { this.squashSpeed += speed; }
+
+  /** How many moons have been grabbed. Once the shirt is full the last one still jumps for each. */
+  wear(count: number): void {
+    const next = Math.min(MOST_MOONS, count);
+    if (count > this.grabbed) this.stuck = 0;
+    this.grabbed = count;
+    this.worn = next;
+    this.loot.count = next;
+  }
+
+  private stick(dt: number): void {
+    this.stuck += dt;
+    for (let i = 0; i < this.worn; i += 1) {
+      // Round the back in a spiral, so they are spread out however many there are.
+      const up = 0.86 - ((i * 0.618) % 1) * 1.25;
+      const round = (((i * 0.382) % 1) - 0.5) * 2.5;
+      const out = Math.sqrt(Math.max(0, 1 - up * up));
+      this.sticker.position.set(Math.sin(round) * out * 0.47, 0.45 + up * 0.52, Math.cos(round) * out * 0.44);
+      this.sticker.rotation.set(-up * 0.8, round, i * 1.7);
+      const fresh = i === this.worn - 1 ? 1 + 1.6 * Math.exp(-this.stuck * 9) : 1;
+      this.sticker.scale.setScalar(0.31 * fresh);
+      this.sticker.updateMatrix();
+      this.loot.setMatrixAt(i, this.sticker.matrix);
+    }
+    this.loot.instanceMatrix.needsUpdate = true;
+  }
+
+  /** Where the head is in the hall. */
+  headAt(into: THREE.Vector3): THREE.Vector3 { return this.head.getWorldPosition(into); }
+
+  /** onBack: lying down, so flat is front to back and not top to bottom. */
+  private jelly(dt: number, onBack: boolean): void {
+    // In small steps, or a slow frame would throw the spring further than it came.
+    for (let i = 0; i < 4; i += 1) {
+      this.squashSpeed += (-420 * this.squash - 13 * this.squashSpeed) * (dt / 4);
+      this.squash = clamp(this.squash + this.squashSpeed * (dt / 4), -0.4, 0.5);
+    }
+    const wide = 1 + this.squash * 0.55;
+    const flat = 1 - this.squash;
+    this.body.scale.set(wide, onBack ? wide : flat, onBack ? flat : wide);
+  }
+
   update(dt: number, mood: RiderMood): void {
+    this.jelly(dt, mood.flail > 0);
+    this.stick(dt);
     const t = mood.time;
     this.hatSpeed -= 26 * dt;
     this.hatLift += this.hatSpeed * dt;

@@ -10,6 +10,7 @@ import { ballroomLight } from './build';
 import { buildBanners, type Banners } from './banner';
 import { buildCandles, type Candles } from './candles';
 import { Crowd } from './crowd';
+import { Dizzy } from './dizzy';
 import { buildHall, type Hall } from './hall';
 import { buildMoons, type Moons } from './moons';
 import { Scraps } from './particles';
@@ -55,6 +56,7 @@ export interface Stage {
   banners: Banners;
   rings: Rings;
   scraps: Scraps;
+  dizzy: Dizzy;
   /** One lamp for everything that hits or is grabbed, in the colour of what it was. */
   flash: THREE.PointLight;
   render(renderer: THREE.WebGLRenderer): void;
@@ -104,13 +106,14 @@ export function buildStage(kit: Kit): Stage {
   const banners = buildBanners(kit);
   const rings = new Rings(kit);
   const scraps = new Scraps(kit, 340);
-  scene.add(hall.group, candles.group, moons.group, rug.mesh, rider.group, puller.group, crowd.group, giant.group, banners.group, rings.group, scraps.mesh);
+  const dizzy = new Dizzy(kit);
+  scene.add(hall.group, candles.group, moons.group, rug.mesh, rider.group, puller.group, crowd.group, giant.group, banners.group, rings.group, scraps.mesh, dizzy.mesh);
 
   let composer: EffectComposer | null = null;
   const sized = new THREE.Vector2();
   let composedAt = '';
   return {
-    scene, camera, hall, candles, moons, rug, rider, puller, crowd, giant, banners, rings, scraps, flash,
+    scene, camera, hall, candles, moons, rug, rider, puller, crowd, giant, banners, rings, scraps, dizzy, flash,
     render(renderer) {
       if (kit.quality === 'low') { renderer.render(scene, camera); return; }
       renderer.getDrawingBufferSize(sized);

@@ -2,12 +2,15 @@
 // everything that happens. All of it goes to the kit's output, which looks after volume, mute and pause.
 import type { Kit } from '../platform/kit/types';
 
-export type Noise = 'grab' | 'gold' | 'windup' | 'yank' | 'trick' | 'hop' | 'land' | 'crack' | 'slam' | 'bonk' | 'slip' | 'saved' | 'thrown' | 'splat' | 'laugh' | 'win' | 'go' | 'act' | 'giant' | 'rank';
+export type Noise = 'grab' | 'gold' | 'windup' | 'yank' | 'trick' | 'hop' | 'land' | 'crack' | 'slam' | 'bonk' | 'slip' | 'saved' | 'thrown' | 'splat' | 'laugh' | 'fray' | 'win' | 'go' | 'act' | 'giant' | 'rank';
 
 export interface Sound {
   play(noise: Noise, amount?: number): void;
-  /** Keeps the band playing. energy 0 is the menu, 1 the last second of a round. act is which step of it, and each step moves the whole band up in pitch. */
-  update(energy: number, playing: boolean, act: number): void;
+  /**
+   * Keeps the band playing. energy 0 is the menu, 1 the last second of a round. act is which step of it, and each
+   * step moves the whole band up in pitch. rush is how fast the hall goes by, 0 to 1, and grip how much of it is left.
+   */
+  update(energy: number, playing: boolean, act: number, rush: number, grip: number): void;
 }
 
 const note = (steps: number): number => 196 * Math.pow(2, steps / 12);
@@ -23,9 +26,18 @@ export function createSound(kit: Kit): Sound {
   const mix = ctx.createDynamicsCompressor();
   mix.threshold.value = -16;
   mix.ratio.value = 5;
-  mix.connect(out);
+  // Loud, and never over: pushed up, then held under the top.
+  const push = ctx.createGain();
+  push.gain.value = 1.5;
+  const lid = ctx.createDynamicsCompressor();
+  lid.threshold.value = -8;
+  lid.knee.value = 4;
+  lid.ratio.value = 20;
+  lid.attack.value = 0.001;
+  lid.release.value = 0.12;
+  mix.connect(push).connect(lid).connect(out);
   const band = ctx.createGain();
-  band.gain.value = 0.5;
+  band.gain.value = 0.62;
   band.connect(mix);
   const effects = ctx.createGain();
   effects.gain.value = 0.9;
@@ -34,6 +46,23 @@ export function createSound(kit: Kit): Sound {
   const hiss = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
   const samples = hiss.getChannelData(0);
   for (let i = 0; i < samples.length; i += 1) samples[i] = Math.random() * 2 - 1;
+
+  // Under the band all the time: wool over floorboards, and the draught of the hall. Louder and higher with speed.
+  const loop = (kind: BiquadFilterType, q: number): { filter: BiquadFilterNode; gain: GainNode } => {
+    const source = ctx.createBufferSource();
+    source.buffer = hiss;
+    source.loop = true;
+    const filter = ctx.createBiquadFilter();
+    filter.type = kind;
+    filter.Q.value = q;
+    const gain = ctx.createGain();
+    gain.gain.value = 0;
+    source.connect(filter).connect(gain).connect(mix);
+    source.start();
+    return { filter, gain };
+  };
+  const wool = loop('lowpass', 0.8);
+  const draught = loop('bandpass', 3);
 
   const shape = (at: number, attack: number, length: number, loud: number, to: AudioNode): GainNode => {
     const gain = ctx.createGain();
@@ -96,8 +125,16 @@ export function createSound(kit: Kit): Sound {
   let lift = 0;
   const sung = (steps: number): number => note(steps + lift);
   let nextAt = 0;
-  const strike = (at: number, beat: number, energy: number, playing: boolean) => {
+  const strike = (at: number, beat: number, energy: number, playing: boolean, grip: number) => {
     const eighth = step % 32;
+    // The rug gallops: two coconut halves, clip then clop.
+    if (playing) {
+      const clop = (when: number, high: boolean, loud: number) => { tone('sine', high ? 1240 : 860, high ? 700 : 480, when, 0.06, loud, band); tone('triangle', high ? 2300 : 1600, high ? 1300 : 900, when, 0.03, loud * 0.4, band); };
+      clop(at, true, 0.3);
+      if (eighth % 2 === 0) clop(at + beat * 0.62, false, 0.24);
+      // Threads going, faster than the band, for as long as there is little left to hold on with.
+      if (grip < 0.4) for (const half of [0, 0.5]) tone('square', 1500, 2100, at + beat * half, 0.045, 0.09, band);
+    }
     if (eighth % 2 === 0) {
       const root = BASS[(eighth / 2) % 16];
       tone('triangle', sung(root - 24) * 1.03, sung(root - 24), at, beat * 0.8, 0.5, band);
@@ -118,12 +155,17 @@ export function createSound(kit: Kit): Sound {
 
   let streak = 0;
   return {
-    update(energy, playing, act) {
+    update(energy, playing, act, rush, grip) {
       lift = playing ? act : 0;
       const now = ctx.currentTime;
+      const wobble = 0.75 + 0.25 * Math.sin(now * 9);
+      wool.filter.frequency.setTargetAtTime(170 + rush * 520, now, 0.12);
+      wool.gain.gain.setTargetAtTime((0.05 + rush * 0.3) * wobble, now, 0.08);
+      draught.filter.frequency.setTargetAtTime(500 + rush * 1100 + Math.sin(now * 1.3) * 160, now, 0.2);
+      draught.gain.gain.setTargetAtTime(0.02 + rush * 0.1, now, 0.2);
       if (nextAt < now) nextAt = now + 0.05;
       const beat = 60 / (playing ? 132 + energy * 68 : 104) / 2;
-      while (nextAt < now + 0.14) { strike(nextAt, beat, energy, playing); nextAt += beat; step += 1; }
+      while (nextAt < now + 0.14) { strike(nextAt, beat, energy, playing, grip); nextAt += beat; step += 1; }
     },
     play(noise, amount = 0) {
       const now = ctx.currentTime + 0.005;
@@ -200,6 +242,7 @@ export function createSound(kit: Kit): Sound {
           break;
         case 'saved':
           tone('triangle', 500, 900, now, 0.14, 0.22);
+          voice([430, 330, 210], now + 0.04, 0.42, 0.45, [650, 1500]);
           break;
         case 'thrown':
           tone('sine', 1500, 170, now, 0.95, 0.4);
@@ -208,7 +251,13 @@ export function createSound(kit: Kit): Sound {
         case 'splat':
           rush('lowpass', 1800, 120, now, 0.3, 1);
           tone('sine', 150, 38, now, 0.35, 1);
+          // Little birds, though they are moons.
+          for (let i = 0; i < 7; i += 1) tone('sine', 2100 + (i % 3) * 260, 2900 + (i % 2) * 300, now + 0.4 + i * 0.17, 0.08, 0.13);
           [0, -1, -2, -3].forEach((s, i) => tone('sawtooth', note(s - 5), note(s - 5) * (i === 3 ? 0.9 : 1), now + 0.32 + i * 0.24, i === 3 ? 0.7 : 0.22, 0.2));
+          break;
+        case 'fray':
+          for (let i = 0; i < 4; i += 1) rush('highpass', 1800, 5200, now + i * 0.07, 0.05, 0.5);
+          voice([700, 880, 760, 940], now, 0.4, 0.5, [900, 2400]);
           break;
         case 'laugh':
           for (let i = 0; i < 6; i += 1) voice([300 - i * 16, 210 - i * 10], now + i * 0.14, 0.12, 0.6, [700, 1200]);

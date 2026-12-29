@@ -5,7 +5,7 @@
 import * as THREE from 'three';
 import type { Game, GameDefinition, InputState, Kit } from '../platform/kit/types';
 import { candleColour } from './candles';
-import { lyingAcross } from './course';
+import { lyingAcross, type Moon } from './course';
 import { GIANT_HEIGHT, GOLD_HEIGHT, MOON_HEIGHT } from './moons';
 import { Overlay, type Spot } from './overlay';
 import { Ride, type RideEvent } from './ride';
@@ -20,7 +20,7 @@ type Scene = 'title' | 'riding' | 'thrown' | 'lasted';
 const PARKED = -1.5;
 const PULLER_AT = RUG_FRONT - 0.85;
 /** How long the fall, or the cheering, is watched before the end screen. */
-const THROWN_SECONDS = 1.7;
+const THROWN_SECONDS = 2.1;
 const LASTED_SECONDS = 2.2;
 /** How long the giant takes to come down through the ceiling. */
 const GIANT_DROP = 0.42;
@@ -28,6 +28,8 @@ const GIANT_DROP = 0.42;
 const GRUMBLES = ['MINE!', 'LET GO!', 'THIS IS DRY CLEAN ONLY!', 'OFF MY RUG!', 'SHOES! SHOES!', 'IT WAS A GIFT!', 'GIMME!', 'I JUST VACUUMED!'];
 const HEAVES = ['HEAVE!', 'HO!', 'PULL, NIGEL!', 'WHO PINCHED ME?', 'MY BACK!', 'IS THIS PAID?', 'HEAVE-HO!', 'I SKIPPED LUNCH!'];
 const BOOMS = ['RUG. MINE.', 'TINY COWBOY.', 'GIVE. RUG.'];
+const HOPS = ['BOING!', 'HUP!', 'WHEE!', 'BOING!', 'YIPPEE!'];
+const CAUGHT = ['MINE! MINE! MINE!', 'FINALLY!', 'AND STAY OFF!', 'TO THE DRY CLEANER!'];
 const AMAZED = ['HOW?!', 'EXCUSE ME?', 'UNHAND IT!', 'NO FAIR!'];
 const PAPER = [new THREE.Color(0xfff1cf), new THREE.Color(0xffffff), new THREE.Color(0xffd98a)];
 const GILT = [new THREE.Color(0xffb51f), new THREE.Color(0xffe27a), new THREE.Color(0xffffff)];
@@ -40,13 +42,14 @@ const PARTY = [new THREE.Color(0x1fd65f), new THREE.Color(0xff2f3d), new THREE.C
 
 function setup(kit: Kit): Game {
   const stage = buildStage(kit);
-  const { scene, camera, rug, rider, puller, crowd, giant, rings, scraps } = stage;
+  const { scene, camera, rug, rider, puller, crowd, giant, rings, scraps, dizzy } = stage;
   const sound = createSound(kit);
   const overlay = new Overlay(kit);
 
   let ride = new Ride(1);
-  // Behind the menu only the moons on the far side are hung: the others would swing past in front of the rider.
-  const menuMoons = ride.course.moons.filter((moon) => moon.x < -0.8);
+  // Behind the menu the moons hang along the far side only, or they would swing past in front of the rider. There is always another.
+  const menuMoons: Moon[] = [];
+  for (let i = 0; i < 12; i += 1) menuMoons.push({ at: i * 6, x: i % 3 === 0 ? -2.9 : -2.1, gold: i % 3 === 0, giant: false, state: 'hanging' });
   let mode: Scene = 'title';
   let clock = 0;
   let since = 0;
@@ -70,6 +73,10 @@ function setup(kit: Kit): Game {
   let tilt = 0; // and rolls it
   let rankSeen = 0;
   let warned = false; // the giant moon has been called
+  let fraying = false; // little grip left, and it has been said
+  let hops = 0;
+  let laughed = false;
+  let splatAt = -1; // when the floor was met
   let device: InputState['device'] = 'keyboard';
   // A thrown rider is on their own.
   const body = new THREE.Vector3();
@@ -92,10 +99,11 @@ function setup(kit: Kit): Game {
 
   /** Light where it happened, in the colour of what happened. */
   const zap = (colour: THREE.Color, x: number, y: number, z: number, strength: number) => {
-    if (kit.reducedMotion) return;
+    // A weaker one must not carry a stronger one's light to where it is: next to the rider that burns the view out.
+    if (kit.reducedMotion || strength < stage.flash.intensity) return;
     stage.flash.color.copy(colour);
     stage.flash.position.set(x, y, z);
-    stage.flash.intensity = Math.max(stage.flash.intensity, strength);
+    stage.flash.intensity = strength;
   };
   const punch = (amount: number) => { if (!kit.reducedMotion) kick = Math.max(kick, amount); };
 
@@ -117,7 +125,7 @@ function setup(kit: Kit): Game {
         scraps.burst(event.x, y, -0.2, { count: event.gold ? 26 : 12, speed: 4, up: 2.5, size: 0.17, life: 0.9, fall: 5, colours: event.gold ? GILT : PAPER });
         overlay.points(event.combo >= 3 && !event.giant ? `+${event.points}  x${ride.multiplier}` : `+${event.points}`, onScreen(event.x, y, 0), event.gold);
         sound.play(event.gold ? 'gold' : 'grab', event.combo);
-        zap(event.gold ? SUN : MOONLIGHT, event.x, y - 0.4, 0.6, event.gold ? 34 : 14);
+        zap(event.gold ? SUN : MOONLIGHT, event.x, y + 0.5, -1.2, event.gold ? 20 : 9);
         if (event.giant) {
           overlay.yell('MOON GRABBED! +500', '#ffd23f', 1.2, 2);
           for (const x of [-2.4, 0, 2.4]) scraps.burst(x, y, -0.4, { count: 44, speed: 7, up: 4, size: 0.26, life: 1.6, fall: 5, colours: GILT });
@@ -158,17 +166,23 @@ function setup(kit: Kit): Game {
           rings.spread(ride.x, 0, 5 + ride.act, OUCH, 0.35);
           tilt = -event.side * (0.03 + ride.act * 0.012);
           jolt(0.16 + event.power * 0.05);
+          rider.squeeze(5 + ride.act);
           if (event.power > 2.8) rider.pop(3.5);
         }
         break;
       case 'hop':
         sound.play('hop');
         rider.pop(5);
+        rider.squeeze(-9);
+        overlay.word(HOPS[hops % HOPS.length], onScreen(ride.x + 1.1, 1.2, 0.4));
+        hops += 1;
         rings.spread(ride.x, 0.3, 3, MOONLIGHT, 0.3);
         scraps.burst(ride.x, 0.3, 0.4, { count: 6, speed: 2.5, up: 1.2, size: 0.13, life: 0.5, fall: 3, colours: DUST });
         break;
       case 'land':
         sound.play('land');
+        rider.squeeze(10);
+        if (hops % 2 === 1) overlay.word('FLUMP!', onScreen(ride.x - 1.2, 0.5, 0.4));
         hump = Math.max(hump, 0.25);
         humpAt = 0.4;
         rings.spread(ride.x, 0.3, 4.6, MOONLIGHT, 0.35);
@@ -183,6 +197,7 @@ function setup(kit: Kit): Game {
         sound.play('slam');
         jolt(0.34);
         const z = ride.distance - event.slot * SLOT;
+        overlay.word('WHUMP!', onScreen(event.both ? 0 : event.side * 2.6, 1.7, z), '#ffd23f');
         for (const side of event.both ? [-1, 1] : [event.side]) {
           const colour = candleColour(event.slot, side);
           for (const x of [side * 3.6, side * 1.6, -side * 0.1]) scraps.burst(x, 0.5, z, { count: 10, speed: 5, up: 4.5, size: 0.2, life: 0.9, fall: 13, colours: [colour] });
@@ -198,6 +213,7 @@ function setup(kit: Kit): Game {
         punch(6);
         jolt(0.4);
         rider.pop(6);
+        rider.squeeze(14);
         lookBack = 0.7;
         break;
       case 'cleared':
@@ -206,10 +222,12 @@ function setup(kit: Kit): Game {
         break;
       case 'slip':
         sound.play('slip');
+        overlay.word('WHOA!', onScreen(ride.x + ride.lean * 0.9, 1.9, 0.2), '#ff7a5c');
         lookBack = 1.1;
         break;
       case 'saved':
         sound.play('saved');
+        overlay.word('PHEW!', onScreen(ride.x, 2.2, 0.2), '#7dffb0');
         break;
       case 'thrown':
         mode = 'thrown';
@@ -220,6 +238,9 @@ function setup(kit: Kit): Game {
         flying.set(event.side * 2.2, 7.4, -1.5);
         bounced = 0;
         turn = 0;
+        laughed = false;
+        rider.squeeze(-12);
+        scraps.burst(body.x, body.y + 0.4, 0.4, { count: Math.min(40, ride.moons * 3), speed: 5, up: 6, size: 0.2, life: 1.2, fall: 8, colours: GILT });
         rider.pop(9);
         jolt(0.3);
         break;
@@ -253,7 +274,7 @@ function setup(kit: Kit): Game {
         { label: 'Paper moons', value: String(ride.moons) },
         { label: 'Yanks hopped', value: String(ride.tricks) },
         // The one line that sends a player straight back in.
-        ...(rank.next ? [{ label: `To ${rank.next}`, value: `${rank.missing} more` }] : []),
+        ...(rank.next ? [{ label: `To ${rank.next}`, value: `+${rank.missing}` }] : []),
       ],
     });
   };
@@ -354,7 +375,7 @@ function setup(kit: Kit): Game {
         flying.y *= -0.32;
         flying.x *= 0.5;
         flying.z *= 0.5;
-        if (bounced === 0) { sound.play('splat'); overlay.yell('SPLAT!', '#ff7a5c', 0.8, 2); zap(OUCH, body.x, 1.5, body.z + 1, 40); rings.spread(body.x, body.z, 6, MOONLIGHT); jolt(0.4); scraps.burst(body.x, 0.2, body.z, { count: 26, speed: 5, up: 2.5, size: 0.17, life: 0.9, fall: 4, colours: DUST }); }
+        if (bounced === 0) { splatAt = clock; rider.squeeze(17); punch(9); sound.play('splat'); overlay.yell('SPLAT!', '#ff7a5c', 0.8, 2); zap(OUCH, body.x, 1.5, body.z + 1, 40); rings.spread(body.x, body.z, 6, MOONLIGHT); jolt(0.4); scraps.burst(body.x, 0.2, body.z, { count: 26, speed: 5, up: 2.5, size: 0.17, life: 0.9, fall: 4, colours: DUST }); }
         bounced += 1;
         if (Math.abs(flying.y) < 0.8) flying.y = 0;
       }
@@ -371,6 +392,7 @@ function setup(kit: Kit): Game {
       rider.group.position.set(across + lean * 0.42, seat + high + party - Math.max(0, Math.abs(lean) - 0.7) * 0.9, 0.15);
       rider.group.rotation.set(Math.sin(clock * 10) * cloth.buck * 0.35 - high * 0.12, 0, -lean * 1.12);
     }
+    rider.wear(mode === 'riding' || mode === 'lasted' ? ride.moons : 0);
     rider.update(dt, {
       lean, panic,
       lookBack: mode === 'lasted' ? smooth(0.5, 0.9, since) : clamp(lookBack * 2, 0, 1),
@@ -429,7 +451,8 @@ function setup(kit: Kit): Game {
     } else if (mode === 'thrown') {
       const near = smooth(0.35, 1.2, since);
       eyeWanted.set(mix(across * follow, body.x + (tall ? 0 : 0.2), near), mix(5.4, tall ? 4.6 : 2.9, near), mix(7, body.z + (tall ? 6.5 : 5), near));
-      targetWanted.set(mix(across * (follow + 0.1), body.x - (tall ? 0 : 1.7), near), mix(1.25, tall ? 4.6 : 0.9, near), mix(-3, body.z - (tall ? 0 : 1), near));
+      // On an upright phone the fall is watched in the middle of the view, clear of the meters, and drops below the panel once that is up.
+      targetWanted.set(mix(across * (follow + 0.1), body.x - (tall || !ended ? 0 : 1.7), near), mix(1.25, tall ? (ended ? 4.6 : 1.7) : 0.9, near), mix(-3, body.z - (tall ? 0 : 1), near));
     } else {
       // Over the rider's shoulder, to the right of the panel or under it: everybody who pulled is on his back.
       fov = tall ? 66 : 52;
@@ -466,9 +489,11 @@ function setup(kit: Kit): Game {
     stage.hall.update(roll, clock);
     const falls = mode === 'title' ? [] : ride.course.falls;
     stage.candles.update(roll, ride.time, clock, falls);
+    if (mode === 'title') for (const moon of menuMoons) while (moon.at < roll - 3) moon.at += menuMoons.length * 6;
     stage.moons.update(roll, clock, mode === 'title' ? menuMoons : ride.course.moons);
+    dizzy.update(mode === 'thrown' && splatAt >= 0 ? clock - splatAt : -1, clock, rider.headAt(spot));
     look(dt, snap);
-    sound.update(mode === 'riding' ? ride.progress : 0, mode === 'riding', ride.act);
+    sound.update(mode === 'riding' ? ride.progress : 0, mode === 'riding', ride.act, mode === 'title' ? 0.12 : clamp(pace / 17, 0, 1), ride.grip);
   };
 
   const hud = (dt: number) => {
@@ -480,12 +505,22 @@ function setup(kit: Kit): Game {
       rankSeen = at;
       if (mode === 'riding') { kit.hud.say(`${rank.title}!`, 1.6); sound.play('rank'); scraps.burst(ride.x, 2.2, 0.4, { count: 14, speed: 3.5, up: 4, size: 0.16, life: 0.9, fall: 6, colours: GILT }); }
     }
+    if (mode === 'riding' && !fraying && ride.grip < 0.4) {
+      fraying = true;
+      sound.play('fray');
+      overlay.yell('HANG ON!', '#ff7a5c', 0.8);
+      scraps.burst(ride.x, 0.5, -0.6, { count: 16, speed: 4, up: 3, size: 0.12, life: 0.8, fall: 5, colours: [OUCH, PAPER[0]] });
+    } else if (fraying && ride.grip > 0.6) fraying = false;
     kit.hud.counter('moons', 'Moons', String(ride.moons));
     kit.hud.counter('time', 'Time', String(Math.ceil(ROUND - ride.time)));
     kit.hud.counter('score', 'Score', String(ride.score));
+    const big = ACTS[ride.act].giant;
+    const face = big ? giant.grab : puller.grab;
+    const cheek = onScreen(face.x + (big ? 1.2 : 0.55), face.y, face.z).x;
     overlay.draw(dt, {
       riding: mode === 'riding', time: ride.time, lean: ride.lean, charge: ride.pullCharge, pullSide: ride.pullSide, height: ride.height, device,
-      puller: ACTS[ride.act].giant ? onScreen(giant.grab.x + 1.2, giant.grab.y - 0.6, giant.grab.z) : onScreen(puller.grab.x, puller.grab.y + 1, puller.grab.z),
+      puller: onScreen(face.x, face.y + (big ? 1.6 : 1), face.z),
+      headWidth: cheek - onScreen(face.x, face.y, face.z).x,
     });
   };
 
@@ -508,6 +543,9 @@ function setup(kit: Kit): Game {
       tilt = 0;
       rankSeen = 0;
       warned = false;
+      fraying = false;
+      hops = 0;
+      splatAt = -1;
       crowd.reset(0);
       rings.clear();
       strike = 0;
@@ -537,6 +575,7 @@ function setup(kit: Kit): Game {
         for (const event of ride.events) react(event);
         if (!warned && ride.time > GIANT_MOON_TIME - 1.3) { warned = true; overlay.yell('GIANT MOON! HOP!', '#ffd23f', 1.15, 2); }
       }
+      if (mode === 'thrown' && !laughed && since > 1) { laughed = true; sound.play('laugh'); overlay.say(CAUGHT[grumble % CAUGHT.length], 1.4); }
       show(dt);
       hud(dt);
       if (mode === 'thrown' && since > THROWN_SECONDS) finish();
@@ -572,6 +611,7 @@ function setup(kit: Kit): Game {
     mode = 'title';
     ride = new Ride(1);
     roll = distanceAt(0);
+    menuMoons.forEach((moon, i) => { moon.at = i * 6; });
     show(0, true);
   }
 }
@@ -579,7 +619,7 @@ function setup(kit: Kit): Game {
 export const gameDefinition: GameDefinition = {
   title: 'Rug Rodeo',
   tagline: 'Your rug. His hands. Thirty seconds.',
-  briefing: 'A butler wants his rug back, and you are sitting on it. Lean left and right to stay on, hop when he yanks, and grab paper moons for points.',
+  briefing: 'A butler wants his rug back, and you are sitting on it. Lean left and right to stay on. Hop his yanks and the falling candles, and grab paper moons for points.',
   theme: { accent: '#ffd23f', ink: '#fff4d6', surface: '#2a0f2b' },
   actions: { jump: 'Hop' },
   setup,
