@@ -1,256 +1,276 @@
-// What is drawn over the view on the kit's HUD canvas: a compass strip, a
-// marker for each place the player has to go, the ring that fills while a
-// brazier is being lit, and the dark and red edges of the screen.
-//
-// The compass and the markers are laid out three ways: for a wide view, for an
-// upright phone and for a phone on its side. On a phone they keep to the room
-// the kit's own heads-up display leaves (see hudroom.ts).
-import * as THREE from 'three';
-import type { HudLayout } from '../platform/kit/types';
-import { hudRoom } from './hudroom';
+// What the game draws over the view: the shouting, the points, the butler's opinions, and which way to lean.
+// Everything is placed inside kit.hud.layout().free, and nothing is drawn over anything already drawn.
+import type { HudLayout, InputState, Kit, Rect } from '../platform/kit/types';
+import { clamp } from './rules';
 
-export interface Marker { x: number; y: number; z: number; color: string; urgent?: boolean }
+const CREAM = '#fff4d6';
+const INK = '#2a0f2b';
+const GOLD = '#ffd23f';
+/** The kit's own face, which its page carries, then whatever is heavy and near. */
+const FACE = "Rubik, ui-rounded, 'Arial Black', system-ui, sans-serif";
+
+interface Shout { text: string; colour: string; age: number; life: number }
+interface Floater { text: string; colour: string; x: number; y: number; age: number }
+/** A point in the view, in the pixels of the overlay. */
+export interface Spot { x: number; y: number }
 
 export interface OverlayState {
-  camera: THREE.PerspectiveCamera;
-  markers: Marker[];
-  playerX: number;
-  playerZ: number;
-  health: number;
-  /** 1 right after a hit, falling to 0. */
-  hurt: number;
-  /** Where the lighting ring goes and how full it is, or null. */
-  channel: { x: number; y: number; z: number; progress: number } | null;
-  reducedMotion: boolean;
+  riding: boolean;
   time: number;
+  lean: number;
+  /** 0 to 1: how much of the yank is wound up. */
+  charge: number;
+  pullSide: number;
+  height: number;
+  device: InputState['device'];
+  puller: Spot;
 }
 
-const view = new THREE.Vector3();
-const forward = new THREE.Vector3();
-const FONT = '600 12px system-ui, -apple-system, Segoe UI, sans-serif';
-const placed: number[] = [];
+export class Overlay {
+  private shout: Shout | null = null;
+  private speech: { text: string; age: number; life: number } | null = null;
+  private readonly floaters: Floater[] = [];
+  private readonly used: Rect[] = [];
+  private clock = 0;
+  /** The player has been seen to lean, and to hop: the prompts go once both are known. */
+  private leaned = 0;
+  private hopped = false;
 
-export function clearOverlay(canvas: HTMLCanvasElement): void {
-  const ctx = canvas.getContext('2d');
-  if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
-}
+  constructor(private readonly kit: Kit) {}
 
-export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, state: OverlayState): void {
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-  const w = canvas.width;
-  const h = canvas.height;
-  ctx.clearRect(0, 0, w, h);
-
-  // Dark corners always; red edges when the casing is failing or was just hit.
-  const corner = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.35, w / 2, h / 2, Math.hypot(w, h) * 0.56);
-  corner.addColorStop(0, 'rgba(0, 0, 0, 0)');
-  corner.addColorStop(1, 'rgba(0, 0, 0, 0.5)');
-  ctx.fillStyle = corner;
-  ctx.fillRect(0, 0, w, h);
-  const low = Math.max(0, 0.55 - state.health) / 0.55;
-  const throb = state.reducedMotion ? 0.8 : 0.7 + 0.3 * Math.sin(state.time * 5);
-  const red = Math.min(0.75, low * 0.4 * throb + (state.reducedMotion ? 0 : state.hurt * 0.5));
-  if (red > 0.01) {
-    const edge = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.3, w / 2, h / 2, Math.hypot(w, h) * 0.55);
-    edge.addColorStop(0, 'rgba(190, 30, 20, 0)');
-    edge.addColorStop(1, `rgba(190, 30, 20, ${red.toFixed(3)})`);
-    ctx.fillStyle = edge;
-    ctx.fillRect(0, 0, w, h);
+  reset(): void {
+    this.shout = null;
+    this.speech = null;
+    this.floaters.length = 0;
+    this.leaned = 0;
+    this.hopped = false;
   }
 
-  const camera = state.camera;
-  camera.getWorldDirection(forward);
-  const heading = Math.atan2(forward.x, -forward.z);
+  /** Leaves nothing behind for the end screen to stand on. */
+  clear(): void {
+    const canvas = this.kit.hud.canvas;
+    canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+  }
 
-  // Compass strip. Top centre on a wide view. On an upright phone it goes under the objective and the
-  // pause button; on a phone on its side, into the gap between them, or under the objective if that is too small.
-  const room = hudRoom(layout);
-  const phone = room.shape !== 'wide';
-  let stripWidth = Math.min(360, w * 0.5);
-  let cx = w / 2;
-  let top = 18;
-  // The part of the view the markers may use.
-  let fieldLeft = 0;
-  let fieldRight = w;
-  let fieldTop = 0;
-  let fieldBottom = h;
-  if (phone) {
-    const gap = room.slot.r - room.slot.l;
-    if (room.shape === 'side' && gap >= 150) {
-      stripWidth = Math.min(360, gap);
-      cx = (room.slot.l + room.slot.r) / 2;
-      top = room.slot.t + 10;
-      fieldTop = room.clear.t;
+  say(text: string, seconds = 1.3): void { this.speech = { text, age: 0, life: seconds }; }
+  yell(text: string, colour = CREAM, seconds = 0.9): void { this.shout = { text, colour, age: 0, life: seconds }; }
+  points(text: string, at: Spot, gold: boolean): void {
+    if (this.floaters.length > 4) this.floaters.shift();
+    this.floaters.push({ text, colour: gold ? GOLD : CREAM, x: at.x, y: at.y, age: 0 });
+  }
+
+  draw(dt: number, state: OverlayState): void {
+    const canvas = this.kit.hud.canvas;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    this.clock += dt;
+    this.used.length = 0;
+    const layout = this.kit.hud.layout();
+    const free = layout.free;
+    const room: Rect = { left: free.left + 10, top: free.top + 8, right: free.right - 10, bottom: free.bottom - 8 };
+    const width = room.right - room.left;
+    const height = room.bottom - room.top;
+    if (width < 120 || height < 60) return;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    // Three sizes for everything: the shout, a label, and small print.
+    const big = Math.round(clamp(Math.min(width * 0.1, height * 0.17), 24, 76));
+    const label = Math.round(clamp(big * 0.45, 17, 30));
+
+    if (state.riding && Math.abs(state.lean) > 0.25 && state.time > 0.8) this.leaned += dt;
+    if (state.height > 0) this.hopped = true;
+    this.drawShout(ctx, dt, room, big);
+    if (state.riding) {
+      this.drawLeanWarning(ctx, room, big, state);
+      if (state.time < 7 && !(this.leaned > 1 && this.hopped)) this.drawHelp(ctx, room, label, state, layout);
+    }
+    this.drawSpeech(ctx, dt, room, label, state.puller);
+    this.drawFloaters(ctx, dt, room, label);
+  }
+
+  /** Takes a box for a piece if it is inside the room and clear of the pieces before it. */
+  private claim(room: Rect, left: number, top: number, width: number, height: number): boolean {
+    const box: Rect = { left, top, right: left + width, bottom: top + height };
+    if (box.left < room.left || box.right > room.right || box.top < room.top || box.bottom > room.bottom) return false;
+    for (const other of this.used) if (box.left < other.right && box.right > other.left && box.top < other.bottom && box.bottom > other.top) return false;
+    this.used.push(box);
+    return true;
+  }
+
+  private lettering(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, size: number, colour: string): void {
+    ctx.font = `900 ${size}px ${FACE}`;
+    ctx.lineWidth = Math.max(4, size * 0.2);
+    ctx.strokeStyle = INK;
+    ctx.strokeText(text, x, y);
+    ctx.fillStyle = colour;
+    ctx.fillText(text, x, y);
+  }
+
+  private drawShout(ctx: CanvasRenderingContext2D, dt: number, room: Rect, big: number): void {
+    const shout = this.shout;
+    if (!shout) return;
+    shout.age += dt;
+    if (shout.age > shout.life) { this.shout = null; return; }
+    let size = big;
+    ctx.font = `900 ${size}px ${FACE}`;
+    const wide = ctx.measureText(shout.text).width;
+    const most = (room.right - room.left) * 0.9;
+    if (wide > most) size = Math.floor((size * most) / wide);
+    const width = Math.min(wide, most) + size * 0.3;
+    const x = (room.left + room.right) / 2;
+    const y = room.top + size * 0.72;
+    if (!this.claim(room, x - width / 2, y - size * 0.7, width, size * 1.4)) return;
+    const still = this.kit.reducedMotion;
+    const pop = still ? 1 : 1 + 0.12 * Math.exp(-shout.age * 14) * Math.cos(shout.age * 30);
+    ctx.save();
+    ctx.globalAlpha = clamp((shout.life - shout.age) * 5, 0, 1);
+    ctx.translate(x, y);
+    ctx.scale(Math.min(1.06, pop), Math.min(1.06, pop));
+    this.lettering(ctx, shout.text, 0, 0, size, shout.colour);
+    ctx.restore();
+  }
+
+  private keycap(ctx: CanvasRenderingContext2D, x: number, y: number, width: number, size: number, down: boolean): void {
+    const height = size * 1.7;
+    const push = down ? 4 : 0;
+    ctx.fillStyle = INK;
+    ctx.beginPath();
+    ctx.roundRect(x - width / 2, y - height / 2 + 5, width, height, 9);
+    ctx.fill();
+    ctx.fillStyle = down ? GOLD : CREAM;
+    ctx.beginPath();
+    ctx.roundRect(x - width / 2, y - height / 2 + push, width, height - 3, 9);
+    ctx.fill();
+  }
+
+  private arrow(ctx: CanvasRenderingContext2D, x: number, y: number, size: number, side: number, colour: string): void {
+    ctx.beginPath();
+    ctx.moveTo(x + side * size * 0.55, y);
+    ctx.lineTo(x - side * size * 0.35, y - size * 0.55);
+    ctx.lineTo(x - side * size * 0.35, y + size * 0.55);
+    ctx.closePath();
+    ctx.fillStyle = colour;
+    ctx.fill();
+  }
+
+  /** Two arrows and the word: what to do, shown with the thing it is done with. */
+  private drawHelp(ctx: CanvasRenderingContext2D, room: Rect, label: number, state: OverlayState, layout: HudLayout): void {
+    const touch = layout.touch || state.device === 'touch';
+    const size = label;
+    const cap = size * 1.8;
+    ctx.font = `900 ${size}px ${FACE}`;
+    const word = ctx.measureText('LEAN').width;
+    const leanWidth = cap * 2 + word + size * 1.6;
+    const button = touch ? 'HOP' : state.device === 'gamepad' ? 'A' : 'SPACE';
+    const hopKey = ctx.measureText(button).width + size * 1.2;
+    const hopWidth = touch ? 0 : hopKey + size * 0.5 + ctx.measureText('HOP').width;
+    const gap = size * 2;
+    const beside = !touch && leanWidth + gap + hopWidth < room.right - room.left;
+    const width = beside ? leanWidth + gap + hopWidth : Math.max(leanWidth, hopWidth);
+    const height = size * 2.3 * (beside || touch ? 1 : 2) + (touch ? size * 1.5 : 0);
+    // On a phone on its side the middle is where the rider is, so the help stands to the left.
+    const middle = layout.shape === 'short' ? room.left + width / 2 + 14 : (room.left + room.right) / 2;
+    const y0 = room.bottom - height;
+    if (!this.claim(room, middle - width / 2 - 14, y0, width + 28, height)) return;
+    ctx.fillStyle = 'rgba(42, 15, 43, 0.72)';
+    ctx.beginPath();
+    ctx.roundRect(middle - width / 2 - 14, y0, width + 28, height, 14);
+    ctx.fill();
+    const lit = this.kit.reducedMotion ? 0 : Math.sin(this.clock * 5) > 0 ? 1 : -1;
+    let x = beside ? middle - width / 2 + leanWidth / 2 : middle;
+    let y = y0 + size * 1.15;
+    if (touch) {
+      const slide = this.kit.reducedMotion ? 0 : Math.sin(this.clock * 4) * (word * 0.5 + size * 0.6);
+      this.arrow(ctx, x - leanWidth / 2 + cap / 2, y, size, -1, CREAM);
+      this.arrow(ctx, x + leanWidth / 2 - cap / 2, y, size, 1, CREAM);
+      ctx.fillStyle = GOLD;
+      ctx.beginPath();
+      ctx.arc(x + slide, y + size * 1.5, size * 0.5, 0, Math.PI * 2);
+      ctx.fill();
     } else {
-      stripWidth = Math.min(360, room.clear.r - room.clear.l);
-      cx = (room.clear.l + room.clear.r) / 2;
-      top = room.clear.t + 10;
-      fieldTop = top + 24;
+      this.keycap(ctx, x - leanWidth / 2 + cap / 2, y, cap, size, lit < 0);
+      this.keycap(ctx, x + leanWidth / 2 - cap / 2, y, cap, size, lit > 0);
+      this.arrow(ctx, x - leanWidth / 2 + cap / 2, y, size * 0.9, -1, INK);
+      this.arrow(ctx, x + leanWidth / 2 - cap / 2, y, size * 0.9, 1, INK);
     }
-    fieldRight = room.shape === 'side' ? room.clear.r : w;
-    fieldBottom = Math.max(fieldTop + 60, room.clear.b);
+    this.lettering(ctx, 'LEAN', x, y, size, CREAM);
+    if (touch) return;
+    if (beside) x = middle + width / 2 - hopWidth / 2; else y += size * 2.3;
+    this.keycap(ctx, x - hopWidth / 2 + hopKey / 2, y, hopKey, size, false);
+    ctx.font = `900 ${size}px ${FACE}`;
+    ctx.fillStyle = INK;
+    ctx.fillText(button, x - hopWidth / 2 + hopKey / 2, y);
+    ctx.textAlign = 'right';
+    this.lettering(ctx, 'HOP', x + hopWidth / 2, y, size, CREAM);
+    ctx.textAlign = 'center';
   }
-  ctx.font = FONT;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillStyle = 'rgba(8, 12, 20, 0.45)';
-  ctx.fillRect(cx - stripWidth / 2, top - 10, stripWidth, 20);
-  const span = Math.PI * 0.6;
-  const onStrip = (bearing: number): number | null => {
-    let rel = bearing - heading;
-    while (rel > Math.PI) rel -= Math.PI * 2;
-    while (rel < -Math.PI) rel += Math.PI * 2;
-    if (Math.abs(rel) > span) return null;
-    return cx + (rel / span) * (stripWidth / 2 - 8);
-  };
-  const letters: Array<[string, number]> = [['N', 0], ['E', Math.PI / 2], ['S', Math.PI], ['W', -Math.PI / 2]];
-  for (const [letter, bearing] of letters) {
-    const x = onStrip(bearing);
-    if (x === null) continue;
-    ctx.fillStyle = letter === 'N' ? 'rgba(255, 230, 190, 0.95)' : 'rgba(210, 220, 240, 0.6)';
-    ctx.fillText(letter, x, top);
-  }
-  for (let tick = 0; tick < 8; tick += 1) {
-    const x = onStrip((tick / 8) * Math.PI * 2 + Math.PI / 8);
-    if (x === null) continue;
-    ctx.fillStyle = 'rgba(210, 220, 240, 0.3)';
-    ctx.fillRect(x - 0.5, top - 4, 1, 8);
-  }
-  ctx.fillStyle = 'rgba(255, 230, 190, 0.9)';
-  ctx.beginPath();
-  ctx.moveTo(cx, top + 15);
-  ctx.lineTo(cx - 5, top + 21);
-  ctx.lineTo(cx + 5, top + 21);
-  ctx.closePath();
-  ctx.fill();
 
-  // Markers.
-  const margin = phone ? 34 : 46;
-  placed.length = 0;
-  const tanHalf = Math.tan((camera.fov * Math.PI) / 360);
-  if (phone) {
-    // On a narrow view the arrows at the edges also step clear of the markers in view: note where those are first.
-    for (const marker of state.markers) {
-      if (Math.hypot(marker.x - state.playerX, marker.z - state.playerZ) < 6) continue;
-      view.set(marker.x, marker.y, marker.z).applyMatrix4(camera.matrixWorldInverse);
-      if (view.z >= -0.1) continue;
-      const qx = w / 2 + (view.x / (-view.z * tanHalf * camera.aspect)) * (w / 2);
-      const qy = h / 2 - (view.y / (-view.z * tanHalf)) * (h / 2);
-      if (qx > fieldLeft + margin && qx < fieldRight - margin && qy > fieldTop + 12 && qy < fieldBottom - 26) placed.push(qx, qy + 9, 24, 16);
+  /** About to go: a stack of arrows on the side the player has to lean to. Shape says it as well as colour. */
+  private drawLeanWarning(ctx: CanvasRenderingContext2D, room: Rect, big: number, state: OverlayState): void {
+    const off = Math.abs(state.lean);
+    const winding = state.charge > 0 && state.height <= 0;
+    if (off < 0.62 && !winding) return;
+    const danger = off >= 0.62;
+    const side = danger ? -Math.sign(state.lean) : state.pullSide;
+    const size = big * (danger ? 1.05 : 0.6 + state.charge * 0.3);
+    const width = size * 2.1;
+    const x = side < 0 ? room.left + width * 0.6 : room.right - width * 0.6;
+    const y = room.top + (room.bottom - room.top) * 0.56;
+    if (!this.claim(room, x - width / 2, y - size * 0.75, width, size * 1.5)) return;
+    const beat = this.kit.reducedMotion ? 0 : Math.sin(this.clock * 16) * size * 0.08;
+    for (let i = 0; i < 2; i += 1) {
+      const at = x + side * (i - 0.5) * size * 0.8 + side * beat;
+      ctx.lineWidth = size * 0.16;
+      ctx.strokeStyle = INK;
+      this.arrow(ctx, at, y, size * 0.85, side, danger ? '#ff5a3c' : GOLD);
+      ctx.stroke();
+      ctx.fill();
     }
   }
-  /** Whether a box that size, centred there, would touch anything already placed. */
-  const taken = (x: number, y: number, halfWide: number, halfTall: number): boolean => {
-    for (let i = 0; i < placed.length; i += 4) if (Math.abs(placed[i] - x) < placed[i + 2] + halfWide && Math.abs(placed[i + 1] - y) < placed[i + 3] + halfTall) return true;
-    return false;
-  };
-  for (const marker of state.markers) {
-    const distance = Math.hypot(marker.x - state.playerX, marker.z - state.playerZ);
-    const bearing = Math.atan2(marker.x - camera.position.x, -(marker.z - camera.position.z));
-    const pip = onStrip(bearing);
-    ctx.fillStyle = marker.color;
-    if (pip !== null) {
-      ctx.beginPath();
-      ctx.arc(pip, top + 6, 3, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    view.set(marker.x, marker.y, marker.z).applyMatrix4(camera.matrixWorldInverse);
-    const depth = -view.z;
-    let sx = 0;
-    let sy = 0;
-    let inside = false;
-    if (depth > 0.1) {
-      sx = w / 2 + (view.x / (depth * tanHalf * camera.aspect)) * (w / 2);
-      sy = h / 2 - (view.y / (depth * tanHalf)) * (h / 2);
-      inside = phone
-        ? sx > fieldLeft + margin && sx < fieldRight - margin && sy > fieldTop + 12 && sy < fieldBottom - 26
-        : sx > margin && sx < w - margin && sy > margin + 30 && sy < h - margin;
-    }
-    if (distance < 6) continue;
-    const pulse = marker.urgent && !state.reducedMotion ? 1 + 0.15 * Math.sin(state.time * 6) : 1;
-    if (inside) {
-      const size = 6 * pulse;
-      ctx.globalAlpha = Math.min(1, 0.35 + distance / 40);
-      ctx.beginPath();
-      ctx.moveTo(sx, sy - size);
-      ctx.lineTo(sx + size, sy);
-      ctx.lineTo(sx, sy + size);
-      ctx.lineTo(sx - size, sy);
-      ctx.closePath();
-      ctx.fill();
-      ctx.fillStyle = 'rgba(240, 236, 226, 0.9)';
-      ctx.fillText(`${Math.round(distance)} m`, sx, sy + size + 11);
+
+  private drawSpeech(ctx: CanvasRenderingContext2D, dt: number, room: Rect, label: number, puller: Spot): void {
+    const speech = this.speech;
+    if (!speech) return;
+    speech.age += dt;
+    if (speech.age > speech.life) { this.speech = null; return; }
+    ctx.font = `900 ${label}px ${FACE}`;
+    const width = ctx.measureText(speech.text).width + label * 1.4;
+    const height = label * 1.9;
+    const x = clamp(puller.x, room.left + width / 2, room.right - width / 2);
+    const y = clamp(puller.y - height * 0.9, room.top + height / 2, room.bottom - height);
+    if (!this.claim(room, x - width / 2, y - height / 2, width, height)) return;
+    ctx.fillStyle = CREAM;
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 4;
+    const nib = clamp(puller.x, x - width / 2 + 18, x + width / 2 - 18);
+    ctx.beginPath();
+    ctx.roundRect(x - width / 2, y - height / 2, width, height, height * 0.4);
+    ctx.stroke();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(nib - 9, y + height / 2 - 2);
+    ctx.lineTo(nib + 2, y + height / 2 + 11);
+    ctx.lineTo(nib + 10, y + height / 2 - 2);
+    ctx.fill();
+    ctx.fillStyle = INK;
+    ctx.fillText(speech.text, x, y);
+  }
+
+  private drawFloaters(ctx: CanvasRenderingContext2D, dt: number, room: Rect, label: number): void {
+    for (let i = this.floaters.length - 1; i >= 0; i -= 1) {
+      const floater = this.floaters[i];
+      floater.age += dt;
+      if (floater.age > 0.8) { this.floaters.splice(i, 1); continue; }
+      ctx.font = `900 ${label}px ${FACE}`;
+      const width = ctx.measureText(floater.text).width + label * 0.4;
+      const x = clamp(floater.x, room.left + width / 2, room.right - width / 2);
+      const y = clamp(floater.y - floater.age * label * 2.6, room.top + label, room.bottom - label);
+      if (!this.claim(room, x - width / 2, y - label * 0.65, width, label * 1.3)) continue;
+      ctx.globalAlpha = clamp((0.8 - floater.age) * 5, 0, 1);
+      this.lettering(ctx, floater.text, x, y, label, floater.colour);
       ctx.globalAlpha = 1;
-    } else {
-      // Off screen: an arrow on the edge, pointing the way.
-      let dx = view.x;
-      let dy = -view.y;
-      // Behind the camera: send the arrow to the bottom edge, on the side to turn towards.
-      if (depth <= 0.1) { dy = Math.abs(dy) + Math.abs(view.z) * 0.5 + 0.001; if (Math.abs(dx) < 0.001) dx = 0.001; }
-      const angle = Math.atan2(dy, dx);
-      const rx = phone ? (fieldRight - fieldLeft) / 2 - margin : w / 2 - margin;
-      const ry = phone ? Math.max(20, (fieldBottom - fieldTop) / 2 - 18) : h / 2 - margin - 10;
-      const scale = 1 / Math.max(Math.abs(Math.cos(angle)) / rx, Math.abs(Math.sin(angle)) / ry);
-      let ex = (phone ? (fieldLeft + fieldRight) / 2 : w / 2) + Math.cos(angle) * scale;
-      // Kept above the meters and counters along the bottom.
-      let ey = phone ? (fieldTop + fieldBottom) / 2 + Math.sin(angle) * scale : Math.min(h - 124, h / 2 + 10 + Math.sin(angle) * scale);
-      // On a tablet, where the kit shows its action buttons on a wide view: not under them.
-      if (!phone && room.touch && ex > room.buttons.l - 30 && ey > room.buttons.t - 24 && ey < room.buttons.b + 24) ex = room.buttons.l - 30;
-      const words = `${Math.round(distance)} m`;
-      const wordsX = ex - Math.cos(angle) * 26;
-      const wordsDown = -Math.sin(angle) * 20;
-      let worded = true;
-      if (phone) {
-        // On a narrow view an arrow and its distance take the nearest free row on their edge, instead of sitting on
-        // another arrow or on a marker in view. With no row free the arrow goes without its distance.
-        const half = ctx.measureText(words).width / 2 + 3;
-        worded = false;
-        for (let step = 0; step < 28 && !worded; step += 1) {
-          for (const sign of step === 0 ? [1] : [1, -1]) {
-            const y = ey + sign * step * 8;
-            if (y < fieldTop + 10 || y > fieldBottom - 10) continue;
-            if (taken(ex, y, 13, 10) || taken(wordsX, y + wordsDown, half, 9)) continue;
-            ey = y;
-            worded = true;
-            break;
-          }
-        }
-        if (worded) placed.push(ex, ey, 13, 10, wordsX, ey + wordsDown, half, 9);
-      }
-      ctx.save();
-      ctx.translate(ex, ey);
-      ctx.rotate(angle);
-      ctx.beginPath();
-      ctx.moveTo(11 * pulse, 0);
-      ctx.lineTo(-6, -7 * pulse);
-      ctx.lineTo(-2, 0);
-      ctx.lineTo(-6, 7 * pulse);
-      ctx.closePath();
-      ctx.fill();
-      ctx.restore();
-      ctx.fillStyle = 'rgba(240, 236, 226, 0.85)';
-      if (worded) ctx.fillText(words, wordsX, ey + wordsDown);
-    }
-  }
-
-  // The ring that fills while lighting.
-  if (state.channel) {
-    view.set(state.channel.x, state.channel.y, state.channel.z).applyMatrix4(camera.matrixWorldInverse);
-    const depth = -view.z;
-    if (depth > 0.1) {
-      const sx = w / 2 + (view.x / (depth * tanHalf * camera.aspect)) * (w / 2);
-      const sy = h / 2 - (view.y / (depth * tanHalf)) * (h / 2);
-      ctx.lineWidth = 5;
-      ctx.lineCap = 'round';
-      ctx.strokeStyle = 'rgba(10, 14, 22, 0.6)';
-      ctx.beginPath();
-      ctx.arc(sx, sy, 20, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.strokeStyle = 'rgba(255, 190, 110, 0.95)';
-      ctx.beginPath();
-      ctx.arc(sx, sy, 20, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, state.channel.progress));
-      ctx.stroke();
     }
   }
 }

@@ -1,624 +1,445 @@
-// Lamplight: the template's sample game, and the bar a Toki game is held to.
+// Rug Rodeo: ride a living room rug down a ballroom while a butler tries to pull it out from under you.
 //
-// A small lamplighter robot rolls through a walled garden at night. Light the
-// six braziers, ring the bell at the centre and hold out while it tolls, then
-// drive off the Hollow that guards the north gate and leave. Shades and
-// stalkers hunt the light the whole way.
-//
-// This file is the rules of the run. The garden is in world.ts, the robot in
-// robot.ts, the hunters in wisps.ts, sound in audio.ts, textures in textures.ts.
-//
-// Like every game at launch it has no items: src/game/items.json is an empty
-// list, nothing here asks kit.owns, and there is no resume() and no preview.
-// examples/items shows the same game after an items update.
+// rules.ts and course.ts say what a round is, ride.ts plays it, and this file shows it: it moves the
+// people and the cloth to match the ride, points the camera, and ends the round through the kit.
 import * as THREE from 'three';
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import type { Game, GameDefinition, InputState, Kit, RunOptions } from '../platform/kit/types';
-import { createSound } from './audio';
-import { clearOverlay, drawOverlay, type Marker } from './overlay';
-import { Particles } from './particles';
-import { buildRobot, reflections } from './robot';
-import { Wisps, type WispEvents } from './wisps';
-import { glowTexture } from './textures';
-import { buildWorld, HALF, START } from './world';
+import type { Game, GameDefinition, InputState, Kit } from '../platform/kit/types';
+import { candleColour } from './candles';
+import { lyingAcross } from './course';
+import { GOLD_HEIGHT, MOON_HEIGHT } from './moons';
+import { Overlay, type Spot } from './overlay';
+import { Ride, type RideEvent } from './ride';
+import { ROUND, SLOT, clamp, distanceAt, ease, mix, rankFor, smooth } from './rules';
+import { RUG_FRONT } from './rug';
+import { createSound } from './sound';
+import { buildStage } from './stage';
 
-type Stage = 'kindle' | 'bell' | 'toll' | 'hollow' | 'leave' | 'endless';
+type Scene = 'title' | 'riding' | 'thrown' | 'lasted';
 
-const RADIUS = 0.45;
-const SPEED = 5;
-const DASH_SPEED = 17;
-const DASH_TIME = 0.2;
-const DASH_RECHARGE = 3.2;
-const PULSE_COST = 0.5;
-const PULSE_RATE = 0.15;
-const LIGHT_SECONDS = 2;
-const BELL_SECONDS = 2;
-const TOLLS = 6;
-const TOLL_GAP = 7;
-const BURN_SECONDS = 55;
+/** Where across the hall the rug is for the menu view. */
+const PARKED = -1.5;
+const PULLER_AT = RUG_FRONT - 0.85;
+/** How long the fall, or the cheering, is watched before the end screen. */
+const THROWN_SECONDS = 1.7;
+const LASTED_SECONDS = 1.9;
 
-const WHITE = new THREE.Color(0xffffff);
+const GRUMBLES = ['MINE!', 'LET GO!', 'THIS IS DRY CLEAN ONLY!', 'OFF MY RUG!', 'SHOES! SHOES!', 'IT WAS A GIFT!', 'GIMME!', 'I JUST VACUUMED!'];
+const AMAZED = ['HOW?!', 'EXCUSE ME?', 'UNHAND IT!', 'NO FAIR!'];
+const PAPER = [new THREE.Color(0xfff1cf), new THREE.Color(0xffffff), new THREE.Color(0xffd98a)];
+const GILT = [new THREE.Color(0xffb51f), new THREE.Color(0xffe27a), new THREE.Color(0xffffff)];
+const DUST = [new THREE.Color(0xd9b58a), new THREE.Color(0xb98f78)];
+const PARTY = [new THREE.Color(0x1fd65f), new THREE.Color(0xff2f3d), new THREE.Color(0xffd23f), new THREE.Color(0x47c8ff), new THREE.Color(0xffffff)];
 
 function setup(kit: Kit): Game {
-  const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(55, 16 / 9, 0.1, 700);
-  kit.renderer.toneMappingExposure = 1.05;
-  // One environment for the whole scene: stone, iron and bronze reflect the same night sky the robot does.
-  // Kept low, so the moon and the fires still do the lighting.
-  scene.environment = reflections(kit);
-  scene.environmentIntensity = 0.3;
-
-  const world = buildWorld(kit, scene);
-  const particles = new Particles(kit.quality === 'low' ? 700 : 1800);
-  scene.add(particles.points);
-  const wisps = new Wisps(scene, particles, world.hollowLight, 44);
+  const stage = buildStage(kit);
+  const { scene, camera, rug, rider, puller, scraps } = stage;
   const sound = createSound(kit);
-  const total = world.braziers.length;
+  const overlay = new Overlay(kit);
 
-  const robot = buildRobot(kit);
-  scene.add(robot.group);
-  world.lanternLight.color.copy(robot.flameColor).lerp(WHITE, 0.4);
-
-  // The pulse: a ring of light that runs out along the ground.
-  const ringMaterial = new THREE.MeshBasicMaterial({ color: 0xffc27a, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
-  const ring = new THREE.Mesh(new THREE.RingGeometry(0.93, 1, 96).rotateX(-Math.PI / 2), ringMaterial);
-  ring.position.y = 0.1;
-  ring.visible = false;
-  scene.add(ring);
-  const waveMaterial = new THREE.MeshBasicMaterial({ map: glowTexture(kit), color: 0xffc27a, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false });
-  const wave = new THREE.Mesh(new THREE.CircleGeometry(1, 48).rotateX(-Math.PI / 2), waveMaterial);
-  wave.visible = false;
-  scene.add(wave);
-  let ringAge = 1;
-  let ringReach = 6;
-
-  // ---- the run -------------------------------------------------------------
-  const player = new THREE.Vector3(START.x, 0, START.z);
-  const velocity = new THREE.Vector3();
-  const dashDirection = new THREE.Vector3();
-  const focus = new THREE.Vector3(START.x, 1.5, START.z);
-  const lanternAt = new THREE.Vector3();
-  const scratch = new THREE.Vector3();
-  const viewSize = new THREE.Vector2();
-  let facing = Math.PI;
-  let camYaw = 0;
-  let camPitch = 0.26;
-  let shake = 0;
-
-  let stage: Stage = 'kindle';
-  let endless = false;
-  let pace = 1;
-  let damage = 0.25;
-  let time = 0;
+  let ride = new Ride(1);
+  let mode: Scene = 'title';
   let clock = 0;
-  let score = 0;
-  let progress = 0;
-  let health = 1;
-  let invulnerable = 0;
-  let hurtFlash = 0;
-  let energy = 1;
-  let flash = 0;
-  const maxDash = 2;
-  let dashCharges = 2;
-  let dashTimer = 0;
-  let dashRefill = 0;
-  const pulseRange = 6;
-  let lit = 0;
-  let channel = 0;
-  let channelTarget = -2; // -2 nothing, -1 the bell, 0 and up a brazier
-  let promptFor = -2;
-  let spawnIn = 5;
-  let tollsDone = 0;
-  let tollIn = 0;
-  let hollowWounds = 0;
-  let over = false;
-  let started = false;
-  let lastSpeed = 0;
-  let lanternDim = 1;
-  const burn: number[] = world.braziers.map(() => 0);
+  let since = 0;
+  let ended = false;
+  let roll = 0; // how far the hall has run, whatever is moving it
+  let pace = 9; // and how fast
+  let weight = 0; // the mouse, a dragged finger or the right stick, as a lean that fades
+  let strike = 0;
+  let strikeSide = 1;
+  let shock = 0;
+  let cheer = 0;
+  let lookBack = 0;
+  let shake = 0;
+  let hump = 0;
+  let humpAt = 9;
+  let grumble = 0;
+  let device: InputState['device'] = 'keyboard';
+  // A thrown rider is on their own.
+  const body = new THREE.Vector3();
+  const flying = new THREE.Vector3();
+  let bounced = 0;
+  let turn = 0;
 
-  const useWord = (input: InputState): string => (input.device === 'touch' ? 'Hold Light' : input.device === 'gamepad' ? 'Hold X' : 'Hold E');
-  const bestSlot = (): string => (endless ? 'bestEndless' : pace > 1 ? 'bestHard' : 'best');
+  const eye = new THREE.Vector3(5, 2.4, -4);
+  const target = new THREE.Vector3(0, 1.2, 0);
+  const eyeWanted = new THREE.Vector3();
+  const targetWanted = new THREE.Vector3();
+  const spot = new THREE.Vector3();
 
-  const events: WispEvents = {
-    hurt(amount, fromX, fromZ) {
-      if (over || invulnerable > 0) return false;
-      health = Math.max(0, health - amount);
-      invulnerable = 1.2;
-      hurtFlash = 1;
-      channel = 0;
-      const d = Math.hypot(player.x - fromX, player.z - fromZ) || 1;
-      velocity.x += ((player.x - fromX) / d) * 7;
-      velocity.z += ((player.z - fromZ) / d) * 7;
-      if (!kit.reducedMotion) shake = Math.max(shake, 0.35);
-      particles.burst(player.x, 1, player.z, 14, 4, 0.5, 0.35, 2, 0.5, 0.3);
-      return true;
-    },
-    sound(name) { sound.play(name); },
-    shake(amount) { if (!kit.reducedMotion) shake = Math.max(shake, amount); },
-    summon(x, z) {
-      for (let i = 0; i < 2; i += 1) wisps.spawn('shade', x + (Math.random() - 0.5) * 6, z + (Math.random() - 0.5) * 6);
-    },
-    hollowFell() {
-      stage = 'leave';
-      score += Math.round(600 * pace);
-      world.setGate(true);
-      sound.play('gate');
-      sound.play('ignite');
-      kit.hud.say('The Hollow is gone and the gate is opening. Leave the garden.', 6);
-    },
+  const onScreen = (x: number, y: number, z: number): Spot => {
+    spot.set(x, y, z).project(camera);
+    return { x: (spot.x * 0.5 + 0.5) * kit.hud.canvas.width, y: (0.5 - spot.y * 0.5) * kit.hud.canvas.height };
   };
 
-  const pulseAt = (x: number, z: number, reach: number) => {
-    ring.position.set(x, 0.1, z);
-    ring.visible = true;
-    wave.position.set(x, 0.14, z);
-    wave.visible = true;
-    ringAge = 0;
-    ringReach = reach;
-    particles.burst(x, 1.1, z, 40, reach * 1.6, 0.6, 0.4, robot.flameColor.r * 2, robot.flameColor.g * 2, robot.flameColor.b * 2, 0.5);
-    const hit = wisps.pulse(x, z, reach, events);
-    score += Math.round((hit.shades * 25 + hit.stalkers * 60 + (hit.hollow ? 100 : 0)) * pace);
-    energy = Math.min(1, energy + (hit.shades + hit.stalkers) * 0.06);
-    if (hit.hollow) hollowWounds += 1;
-  };
+  const jolt = (amount: number) => { if (!kit.reducedMotion) shake = Math.max(shake, amount); };
 
-  const light = (index: number) => {
-    const b = world.braziers[index];
-    b.lit = true;
-    burn[index] = BURN_SECONDS;
-    lit = world.braziers.filter((x) => x.lit).length;
-    health = Math.min(1, health + damage);
-    energy = 1;
-    dashCharges = maxDash;
-    score += Math.round(150 * pace);
-    sound.play('ignite');
-    particles.burst(b.x, 2.2, b.z, 80, 7, 1.6, 0.2, 2.4, 1.1, 0.3, 2.5);
-    wisps.clearNear(b.x, b.z, 9);
-    if (!kit.reducedMotion) flash = Math.max(flash, 0.6);
-    if (endless) { kit.hud.say('Burning again. It will not last.', 3); return; }
-    const left = total - lit;
-    if (left === 0) {
-      stage = 'bell';
-      kit.hud.say('All six burn. Now ring the bell at the centre of the garden.', 6);
-    } else if (lit === 2) {
-      kit.hud.say(`Brazier lit. ${left} to go. Something faster is circling now.`, 5);
-    } else {
-      kit.hud.say(`Brazier lit. ${left} to go.`, 3.5);
-    }
-  };
-
-  const spawn = () => {
-    let interval = 9;
-    let most = 3;
-    let stalkers = 0;
-    if (stage === 'kindle') {
-      interval = 9 - (lit / total) * 5.5;
-      most = 2 + lit;
-      stalkers = lit >= 2 ? 0.2 + lit * 0.08 : 0;
-    } else if (stage === 'bell') { interval = 4; most = 8; stalkers = 0.4; }
-    else if (stage === 'toll') { interval = 1.7; most = 12; stalkers = 0.3; }
-    else if (stage === 'hollow') { interval = 6; most = 5; stalkers = 0.35; }
-    else if (stage === 'endless') { interval = Math.max(1.6, 8 - time / 40); most = Math.min(14, 3 + time / 25); stalkers = Math.min(0.5, time / 200); }
-    else return;
-    spawnIn = interval / pace;
-    if (wisps.alive >= most) return;
-    for (let attempt = 0; attempt < 6; attempt += 1) {
-      const a = Math.random() * Math.PI * 2;
-      const r = 22 + Math.random() * 6;
-      const x = Math.max(-HALF + 2, Math.min(HALF - 2, player.x + Math.cos(a) * r));
-      const z = Math.max(-HALF + 2, Math.min(HALF - 2, player.z + Math.sin(a) * r));
-      if (Math.hypot(x - player.x, z - player.z) < 14) continue;
-      wisps.spawn(Math.random() < stalkers ? 'stalker' : 'shade', x, z);
-      return;
-    }
-  };
-
-  const placeCamera = (dt: number, snap: boolean) => {
-    scratch.set(player.x, 1.5, player.z);
-    if (snap) focus.copy(scratch); else focus.lerp(scratch, 1 - Math.exp(-dt * 10));
-    const distance = 7.2;
-    const flat = Math.cos(camPitch) * distance;
-    camera.position.set(focus.x + Math.sin(camYaw) * flat, focus.y + Math.sin(camPitch) * distance, focus.z + Math.cos(camYaw) * flat);
-    const edge = HALF - 0.9;
-    camera.position.x = Math.max(-edge, Math.min(edge, camera.position.x));
-    camera.position.z = Math.min(edge, camera.position.z);
-    if (Math.abs(camera.position.x) > 3.2 || world.gateOpen < 0.5) camera.position.z = Math.max(-edge, camera.position.z);
-    if (shake > 0.001) {
-      camera.position.x += (Math.random() - 0.5) * shake;
-      camera.position.y += (Math.random() - 0.5) * shake;
-      shake *= Math.max(0, 1 - dt * 7);
-    }
-    camera.lookAt(focus.x, focus.y + 1.0, focus.z);
-  };
-
-  const ambient = (dt: number) => {
-    world.braziers.forEach((b) => {
-      if (Math.hypot(b.x - camera.position.x, b.z - camera.position.z) > 60) return;
-      const rate = b.glow > 0.3 ? 16 : 0.7;
-      if (Math.random() < dt * rate) {
-        particles.emit({
-          x: b.x + (Math.random() - 0.5) * 0.8, y: 1.9, z: b.z + (Math.random() - 0.5) * 0.8,
-          vx: (Math.random() - 0.5) * 0.8, vy: 1 + Math.random() * 1.6, vz: (Math.random() - 0.5) * 0.8,
-          life: 1.4 + Math.random() * 1.6, size: 0.09 + Math.random() * 0.05, r: 2.4, g: 0.9 + Math.random() * 0.5, b: 0.2, lift: 0.8, drag: 0.3,
-        });
+  const react = (event: RideEvent) => {
+    switch (event.kind) {
+      case 'grab': {
+        const y = event.gold ? GOLD_HEIGHT : MOON_HEIGHT;
+        scraps.burst(event.x, y, -0.2, { count: event.gold ? 26 : 12, speed: 4, up: 2.5, size: 0.17, life: 0.9, fall: 5, colours: event.gold ? GILT : PAPER });
+        overlay.points(event.combo >= 3 ? `+${event.points}  x${ride.multiplier}` : `+${event.points}`, onScreen(event.x, y, 0), event.gold);
+        sound.play(event.gold ? 'gold' : 'grab', event.combo);
+        if (event.gold) overlay.yell('GOLD MOON!', '#ffd23f');
+        break;
       }
+      case 'windup':
+        sound.play('windup');
+        if (ride.time < 7) overlay.yell('HOP!', '#ffd23f', 0.8);
+        if (grumble % 2 === 0) overlay.say(GRUMBLES[(grumble / 2) % GRUMBLES.length]);
+        grumble += 1;
+        break;
+      case 'yank':
+        strike = 1;
+        strikeSide = event.side;
+        hump = 0.55;
+        humpAt = RUG_FRONT;
+        if (event.dodged) {
+          shock = 1;
+          cheer = 1;
+          sound.play('trick');
+          overlay.yell('YOINK! +100', '#7dffb0');
+          overlay.say(AMAZED[ride.tricks % AMAZED.length], 0.9);
+        } else {
+          sound.play('yank');
+          overlay.yell('YANK!', '#ff7a5c', 0.6);
+          jolt(0.16 + event.power * 0.05);
+          if (event.power > 2.8) rider.pop(3.5);
+        }
+        break;
+      case 'hop':
+        sound.play('hop');
+        rider.pop(5);
+        scraps.burst(ride.x, 0.3, 0.4, { count: 6, speed: 2.5, up: 1.2, size: 0.13, life: 0.5, fall: 3, colours: DUST });
+        break;
+      case 'land':
+        sound.play('land');
+        hump = Math.max(hump, 0.25);
+        humpAt = 0.4;
+        scraps.burst(ride.x, 0.2, 0.4, { count: 10, speed: 4, up: 1, size: 0.14, life: 0.5, fall: 3, colours: DUST });
+        break;
+      case 'crack':
+        sound.play('crack');
+        overlay.yell('TIMBER!', '#ffd23f', 0.8);
+        break;
+      case 'slam': {
+        sound.play('slam');
+        jolt(0.34);
+        const colour = candleColour(event.slot, event.side);
+        const z = ride.distance - event.slot * SLOT;
+        for (const x of [event.side * 3.6, event.side * 1.6, -event.side * 0.1]) scraps.burst(x, 0.5, z, { count: 10, speed: 5, up: 4.5, size: 0.2, life: 0.9, fall: 13, colours: [colour] });
+        if (!kit.reducedMotion) { stage.flash.color.copy(colour); stage.flash.position.set(event.side * 1.5, 2, z); stage.flash.intensity = 90; }
+        break;
+      }
+      case 'bonk':
+        sound.play('bonk');
+        overlay.yell('BONK!', '#ff7a5c', 0.7);
+        jolt(0.4);
+        rider.pop(6);
+        lookBack = 0.7;
+        break;
+      case 'cleared':
+        overlay.yell('HURDLED! +50', '#7dffb0', 0.8);
+        break;
+      case 'slip':
+        sound.play('slip');
+        lookBack = 1.1;
+        break;
+      case 'saved':
+        sound.play('saved');
+        break;
+      case 'thrown':
+        mode = 'thrown';
+        since = 0;
+        sound.play('thrown');
+        overlay.yell('YEEEEET!', '#ff7a5c', 1.2);
+        body.set(ride.x + ride.lean * 0.7, 0.9, 0.2);
+        flying.set(event.side * 2.2, 7.4, -1.5);
+        bounced = 0;
+        turn = 0;
+        rider.pop(9);
+        jolt(0.3);
+        break;
+      case 'lasted':
+        mode = 'lasted';
+        since = 0;
+        sound.play('win');
+        overlay.yell('YEEEEHAW!', '#ffd23f', 1.7);
+        overlay.say('MY RUG...', 1.8);
+        for (const x of [-3, 0, 3]) scraps.burst(x, 4.5, -1.5, { count: 40, speed: 4, up: 4, size: 0.2, life: 3, fall: 2.6, colours: PARTY });
+        rider.pop(8);
+        break;
+    }
+  };
+
+  const finish = () => {
+    if (ended) return;
+    ended = true;
+    const won = ride.over === 'lasted';
+    const rank = rankFor(ride.score, won);
+    overlay.clear();
+    kit.end({
+      won,
+      title: rank.title,
+      reason: rank.reason,
+      results: [
+        { label: 'Seconds on the rug', value: `${ride.time.toFixed(1)} of ${ROUND}` },
+        { label: 'Paper moons', value: String(ride.moons) },
+        { label: 'Best moon streak', value: String(ride.bestCombo) },
+        { label: 'Yanks hopped', value: String(ride.tricks) },
+      ],
     });
-    if (Math.random() < dt * 9) {
-      const a = Math.random() * Math.PI * 2;
-      const r = 2 + Math.random() * 12;
-      particles.emit({ x: player.x + Math.cos(a) * r, y: 0.3 + Math.random() * 3, z: player.z + Math.sin(a) * r, vx: 0.3, vy: 0.05, vz: 0.1, life: 4, size: 0.09, r: 0.3, g: 0.36, b: 0.5 });
-    }
-    if (Math.random() < dt * 5) {
-      particles.emit({
-        x: lanternAt.x + (Math.random() - 0.5) * 0.2, y: lanternAt.y, z: lanternAt.z + (Math.random() - 0.5) * 0.2,
-        vx: 0, vy: 0.5, vz: 0, life: 1.2, size: 0.1, r: robot.flameColor.r * 1.6, g: robot.flameColor.g * 1.6, b: robot.flameColor.b * 1.6, lift: 0.4,
-      });
-    }
   };
 
-  /** Everything that moves whether or not a run is being played. */
-  const animate = (dt: number, speed: number, channeling: boolean) => {
+  /** Puts the rug, the rider and the butler where the ride says they are. */
+  const pose = (dt: number) => {
+    const onRug = mode === 'riding' || mode === 'lasted';
+    const demo = mode === 'title';
+    const lean = demo ? Math.sin(clock * 1.7) * 0.42 : ride.lean;
+    const across = demo ? PARKED + Math.sin(clock * 0.8) * 0.2 : mode === 'lasted' ? mix(ride.x, PARKED, smooth(0.2, 1.5, since)) : ride.x;
+    // On the title he keeps trying, over and over.
+    const cycle = (clock % 2.6) / 2.6;
+    if (demo && cycle > 0.62 && cycle - dt / 2.6 <= 0.62) { strike = 1; strikeSide = Math.floor(clock / 2.6) % 2 === 0 ? 1 : -1; hump = 0.5; humpAt = RUG_FRONT; rider.pop(4); }
+    const charge = demo ? smooth(0.25, 0.6, cycle) * (cycle < 0.62 ? 1 : 0) : mode === 'riding' ? ride.pullCharge : 0;
+    const pullSide = charge > 0 ? (demo ? (Math.floor(clock / 2.6) % 2 === 0 ? 1 : -1) : ride.pullSide) : strikeSide;
+
+    strike *= Math.exp(-4.5 * dt);
+    shock *= Math.exp(-1.6 * dt);
+    cheer *= Math.exp(-2.4 * dt);
+    lookBack = Math.max(0, lookBack - dt);
+    hump *= Math.exp(-1.6 * dt);
+    humpAt += 13 * dt;
+
+    const buck = demo ? 0.24 : mode === 'riding' ? mix(0.18, 0.4, ride.progress) : 0.04;
+    const gone = mode === 'thrown' ? since : 0;
+    const spent = mode === 'lasted' ? smooth(0.1, 0.6, since) : 0;
+    const cloth = rug.pose;
+    cloth.time = clock;
+    cloth.buck += (buck - cloth.buck) * ease(6, dt);
+    cloth.lean = lean;
+    cloth.hump = hump;
+    cloth.humpAt = humpAt;
+    cloth.drag += ((charge * 0.3 + strike * 1.15) * pullSide - cloth.drag) * ease(24, dt);
+    cloth.hold = mix(1, 0.02, spent);
+    cloth.bumps.length = 0;
+    const rugZ = -gone * gone * 9 - gone * 2;
+    if (mode !== 'title') {
+      for (const fall of ride.course.falls) {
+        if (fall.state !== 'down' && fall.state !== 'passed') continue;
+        const z = ride.distance + (roll - rollAtEnd) * (mode === 'riding' ? 0 : 1) - fall.at - rugZ;
+        if (z < RUG_FRONT - 2 || z > 4) continue;
+        const wax = lyingAcross(fall);
+        cloth.bumps.push({ z, from: wax.from - across, to: wax.to - across });
+      }
+    }
+    rug.update();
+    rug.mesh.position.set(across, 0, rugZ);
+
+    // The butler.
+    const front = across + rug.shiftAt(RUG_FRONT);
+    puller.group.position.set(mix(across + cloth.drag * 0.45, across, spent), 0, PULLER_AT + rugZ + spent * 1.3);
+    puller.update({
+      time: clock, side: pullSide, charge, strike, shock: Math.min(1, shock * 1.4), down: spent,
+      gloat: mode === 'thrown' ? smooth(0.3, 0.7, since) : 0, speed: mode === 'thrown' ? 12 : pace,
+    }, front - puller.group.position.x, rug.heightAt(0, RUG_FRONT));
+
+    // The rider.
+    const panic = demo ? 0.15 + strike * 0.5 : onRug ? clamp(smooth(0.5, 0.95, Math.abs(lean)) + strike * 0.5, 0, 1) : 0;
+    const seat = rug.heightAt(0, 0.15) - 0.04;
+    if (mode === 'thrown') {
+      body.addScaledVector(flying, dt);
+      flying.y -= 17 * dt;
+      if (body.y < 0.34 && flying.y < 0) {
+        body.y = 0.34;
+        flying.y *= -0.32;
+        flying.x *= 0.5;
+        flying.z *= 0.5;
+        if (bounced === 0) { sound.play('splat'); overlay.yell('SPLAT!', '#ff7a5c', 0.8); jolt(0.4); scraps.burst(body.x, 0.2, body.z, { count: 26, speed: 5, up: 2.5, size: 0.17, life: 0.9, fall: 4, colours: DUST }); }
+        bounced += 1;
+        if (Math.abs(flying.y) < 0.8) flying.y = 0;
+      }
+      body.x = clamp(body.x, -2.6, 2.6);
+      if (bounced > 0) flying.multiplyScalar(Math.exp(-3 * dt));
+      // Tumbles through the air and stops face up, feet to the camera.
+      const flat = Math.PI * 2 + Math.PI / 2;
+      turn = bounced > 0 ? turn + (flat - turn) * ease(14, dt) : Math.min(flat, turn + 8 * dt);
+      rider.group.position.copy(body);
+      rider.group.rotation.set(-turn, Math.PI * smooth(0, 0.45, since) - Math.sign(ride.lean) * 0.45 * smooth(0.6, 0.9, since), 0);
+    } else {
+      const high = demo ? 0 : ride.height;
+      const party = mode === 'lasted' ? Math.abs(Math.sin(since * 7)) * 0.35 * Math.exp(-since * 0.5) : 0;
+      rider.group.position.set(across + lean * 0.42, seat + high + party - Math.max(0, Math.abs(lean) - 0.7) * 0.9, 0.15);
+      rider.group.rotation.set(Math.sin(clock * 10) * cloth.buck * 0.35 - high * 0.12, 0, -lean * 1.12);
+    }
+    rider.update(dt, {
+      lean, panic,
+      lookBack: clamp(lookBack * 2, 0, 1),
+      cheer: Math.max(cheer, mode === 'lasted' ? 1 : 0, ride.flying && mode === 'riding' ? 0.9 : 0),
+      flail: mode === 'thrown' ? (bounced > 0 ? 0.22 * Math.exp(-since * 0.3) : 1) : 0,
+      time: clock,
+    });
+  };
+
+  let rollAtEnd = 0;
+
+  /** The menu view: the butler, the rug and the rider side on, to the right of the kit's panel or under it. */
+  const beside = (tall: boolean): number => {
+    if (tall) {
+      // The shorter the phone, the more of it the panel covers, and the lower the three of them have to stand.
+      eyeWanted.set(4.9, 3, -13);
+      targetWanted.set(-0.16, 5.5 + clamp((760 - kit.hud.canvas.height) / 120, 0, 1) * 0.8, -4.4);
+      return 62;
+    }
+    eyeWanted.set(4.4, 2.3, -8.2);
+    if (camera.aspect > 1.95) targetWanted.set(1.89, 1.4, -0.6); else targetWanted.set(0.83, 1.4, -1.04);
+    return 48;
+  };
+
+  const look = (dt: number, snap: boolean) => {
+    const tall = camera.aspect < 0.85;
+    const across = mode === 'title' ? 0 : ride.x;
+    // An upright phone sees little to the sides, so there the camera keeps closer to the rug.
+    const follow = tall ? 0.85 : 0.65;
+    let fov = tall ? 66 : 52;
+    if (mode === 'title') {
+      fov = beside(tall);
+    } else if (mode === 'riding') {
+      // From over the rider's shoulder and a little to one side, so the hat never hides the butler.
+      eyeWanted.set(across * follow + (tall ? 1 : 1.7), tall ? 5.4 : 5.7, tall ? 8.2 : 7.3);
+      targetWanted.set(across * (follow + 0.1), tall ? 1.6 : 1.25, -3);
+    } else if (mode === 'thrown') {
+      const near = smooth(0.35, 1.2, since);
+      eyeWanted.set(mix(across * follow, body.x + (tall ? 0 : 0.2), near), mix(5.4, tall ? 4.6 : 2.9, near), mix(7, body.z + (tall ? 6.5 : 5), near));
+      targetWanted.set(mix(across * (follow + 0.1), body.x - (tall ? 0 : 1.7), near), mix(1.25, tall ? 4.6 : 0.9, near), mix(-3, body.z - (tall ? 0 : 1), near));
+    } else {
+      fov = beside(tall);
+      // A little further round, to take in the butler on his back.
+      if (!tall) targetWanted.x -= 0.6;
+    }
+    const quick = snap ? 1 : ease(mode === 'riding' ? 7 : 4, dt);
+    eye.lerp(eyeWanted, quick);
+    target.lerp(targetWanted, quick);
+    camera.position.copy(eye);
+    if (shake > 0.002) {
+      camera.position.x += Math.sin(clock * 71) * shake;
+      camera.position.y += Math.sin(clock * 83 + 1) * shake;
+      shake *= Math.exp(-8 * dt);
+    }
+    camera.lookAt(target);
+    if (Math.abs(camera.fov - fov) > 0.05) { camera.fov += (fov - camera.fov) * quick; camera.updateProjectionMatrix(); }
+  };
+
+  const show = (dt: number, snap = false) => {
     clock += dt;
-    robot.group.position.set(player.x, 0, player.z);
-    robot.group.rotation.y = facing;
-    robot.update(dt, { time: clock, speed, surge: ((speed - lastSpeed) / Math.max(dt, 0.001)) * 0.05, dashing: dashTimer > 0, channeling, hurt: hurtFlash });
-    lastSpeed = speed;
-    robot.group.updateMatrixWorld(true);
-    robot.lantern.getWorldPosition(lanternAt);
-    // The light sits a little ahead of the lantern, clear of the crook, so nothing next to it burns out white.
-    world.lanternLight.position.set(lanternAt.x + Math.sin(facing) * 0.4, lanternAt.y + 0.12, lanternAt.z + Math.cos(facing) * 0.4);
-    flash = Math.max(0, flash - dt * 2.4);
-    const flicker = 0.92 + Math.sin(clock * 13) * 0.04 + Math.sin(clock * 29) * 0.04;
-    // The lantern gutters when the robot has fallen.
-    const fallen = over && health <= 0;
-    lanternDim += ((fallen ? 0.12 : 1) - lanternDim) * Math.min(1, dt * 3);
-    world.lanternLight.intensity = (58 + flash * 220) * flicker * lanternDim;
-    robot.group.visible = !(invulnerable > 0 && !over && !kit.reducedMotion && Math.floor(clock * 14) % 2 === 0 && dashTimer <= 0);
-    if (ringAge < 1) {
-      ringAge = Math.min(1, ringAge + dt * 2.6);
-      const eased = 1 - Math.pow(1 - ringAge, 3);
-      ring.scale.setScalar(0.4 + eased * (ringReach - 0.4));
-      ringMaterial.opacity = (1 - ringAge) * 0.9;
-      wave.scale.setScalar(0.6 + eased * ringReach * 1.25);
-      waveMaterial.opacity = (1 - ringAge) * (kit.reducedMotion ? 0.15 : 0.3);
-      if (ringAge >= 1) { ring.visible = false; wave.visible = false; }
+    since += dt;
+    if (mode === 'riding') { roll = ride.distance; rollAtEnd = roll; pace = ride.speed; }
+    else {
+      if (mode === 'title') pace = 9; else pace *= Math.exp(-(mode === 'thrown' ? 2.6 : 1.7) * dt);
+      roll += pace * dt;
     }
-    ambient(dt);
-    world.update(dt, clock, focus, camera);
-    kit.renderer.getDrawingBufferSize(viewSize);
-    particles.update(dt, viewSize.y, camera.fov);
+    pose(dt);
+    stage.flash.intensity *= Math.exp(-7 * dt);
+    scraps.update(dt, pace);
+    stage.hall.update(roll, clock);
+    const falls = mode === 'title' ? [] : ride.course.falls;
+    stage.candles.update(roll, ride.time, clock, falls);
+    stage.moons.update(roll, clock, ride.course.moons);
+    look(dt, snap);
+    sound.update(mode === 'riding' ? ride.progress : 0, mode === 'riding');
   };
 
-  const nearestFire = (): number => {
-    let best = 0;
-    for (const b of world.braziers) if (b.glow > 0.2) best = Math.max(best, b.glow * Math.max(0, 1 - Math.hypot(b.x - player.x, b.z - player.z) / 26));
-    return best;
+  const hud = (dt: number) => {
+    kit.hud.meter('grip', 'Grip', ride.grip);
+    kit.hud.counter('moons', 'Moons', String(ride.moons));
+    kit.hud.counter('time', 'Time', String(Math.ceil(ROUND - ride.time)));
+    kit.hud.counter('score', 'Score', String(ride.score));
+    overlay.draw(dt, {
+      riding: mode === 'riding', time: ride.time, lean: ride.lean, charge: ride.pullCharge, pullSide: ride.pullSide, height: ride.height, device,
+      puller: onScreen(puller.grab.x, puller.grab.y + 1, puller.grab.z),
+    });
   };
 
-  // ---- drawing, with a soft glow on everything bright ----------------------
-  let composer: EffectComposer | null = null;
-  const sized = new THREE.Vector2();
-  let composedAt = '';
-  const render = (renderer: THREE.WebGLRenderer) => {
-    if (kit.quality === 'low') { renderer.render(scene, camera); return; }
-    renderer.getDrawingBufferSize(sized);
-    if (!composer) {
-      const target = new THREE.WebGLRenderTarget(sized.x, sized.y, { type: THREE.HalfFloatType, samples: kit.quality === 'high' ? 4 : 0 });
-      composer = new EffectComposer(renderer, target);
-      composer.addPass(new RenderPass(scene, camera));
-      composer.addPass(new UnrealBloomPass(new THREE.Vector2(sized.x / 2, sized.y / 2), 0.5, 0.7, 1.0));
-      composer.addPass(new OutputPass());
-    }
-    const key = `${sized.x}x${sized.y}`;
-    if (key !== composedAt) { composedAt = key; composer.setSize(sized.x, sized.y); }
-    composer.render();
-  };
-
-  const game: Game = {
+  show(0, true);
+  return {
     scene,
     camera,
-    render,
-    start(options: RunOptions) {
-      ringMaterial.color.copy(robot.flameColor);
-      waveMaterial.color.copy(robot.flameColor);
-      endless = options.mode === 'endless';
-      const hard = options.difficulty === 'hard';
-      pace = hard ? 1.2 : 1;
-      damage = hard ? 0.34 : 0.25;
-      stage = endless ? 'endless' : 'kindle';
-      player.set(START.x, 0, START.z);
-      velocity.set(0, 0, 0);
-      facing = Math.PI;
-      camYaw = 0;
-      camPitch = 0.26;
-      time = 0; score = 0; progress = 0; health = 1; invulnerable = 0; hurtFlash = 0; energy = 1; flash = 0;
-      dashCharges = maxDash; dashTimer = 0; dashRefill = 0;
-      lit = 0; channel = 0; channelTarget = -2; promptFor = -2; spawnIn = 5; tollsDone = 0; tollIn = 0; hollowWounds = 0;
-      over = false;
-      started = true;
-      burn.fill(0);
-      world.reset();
-      wisps.clearAll();
-      if (!endless) for (const b of world.braziers) wisps.guard(b.x, b.z, hard ? 4 : 3);
-      particles.clear();
-      ring.visible = false;
-      wave.visible = false;
-      sound.channel(0);
-      placeCamera(0, true);
-      const best = Number(kit.store.get(bestSlot())) || 0;
-      kit.hud.say(endless
-        ? 'Braziers burn out in this mode. Keep as many alight as you can.'
-        : `The garden has gone dark. Light the six braziers.${best > 0 ? ` Best so far: ${best}.` : ''}`, 6);
+    render: stage.render,
+    resize() { look(0, true); },
+    start() {
+      ride = new Ride(Math.floor(Math.random() * 1e9));
+      mode = 'riding';
+      since = 0;
+      ended = false;
+      weight = 0;
+      strike = 0;
+      shock = 0;
+      cheer = 0;
+      lookBack = 0;
+      shake = 0;
+      hump = 0;
+      humpAt = 9;
+      grumble = Math.floor(Math.random() * GRUMBLES.length) * 2;
+      rug.pose.drag = 0;
+      rug.pose.hold = 1;
+      stage.flash.intensity = 0;
+      scraps.clear();
+      overlay.reset();
+      overlay.yell('RIDE!', '#ffd23f', 1);
+      kit.hud.objective('Stay on the rug');
+      sound.play('go');
+      show(0, true);
+      hud(0);
     },
-    update(dt: number, input: InputState) {
-      time += dt;
-      invulnerable = Math.max(0, invulnerable - dt);
-      hurtFlash = Math.max(0, hurtFlash - dt * 2.5);
-      energy = Math.min(1, energy + (PULSE_RATE * dt) / (pace > 1 ? 1.15 : 1));
-
-      // Look and move.
-      camYaw -= input.look.x;
-      camPitch = Math.max(0.06, Math.min(1.25, camPitch - input.look.y));
-      let wantX = -Math.sin(camYaw) * input.move.y + Math.cos(camYaw) * input.move.x;
-      let wantZ = -Math.cos(camYaw) * input.move.y - Math.sin(camYaw) * input.move.x;
-      const want = Math.hypot(wantX, wantZ);
-
-      // What can be lit from here.
-      let target = -2;
-      if (stage === 'kindle' || stage === 'endless') {
-        let nearest = 3.1;
-        for (let i = 0; i < world.braziers.length; i += 1) {
-          const b = world.braziers[i];
-          const d = Math.hypot(b.x - player.x, b.z - player.z);
-          if (!b.lit && d < nearest) { nearest = d; target = i; }
-        }
-      } else if (stage === 'bell' && Math.hypot(player.x, player.z) < 4.6) {
-        target = -1;
+    update(dt, input) {
+      device = input.device;
+      if (mode === 'riding') {
+        weight = clamp(weight * Math.exp(-3.2 * dt) + input.look.x * 4, -1, 1);
+        ride.step(dt, clamp(input.move.x + weight, -1, 1), input.pressed('jump') || input.pressed('primary'));
+        for (const event of ride.events) react(event);
       }
-      if (target !== channelTarget) { channelTarget = target; channel = 0; }
-      if (target !== -2 && target !== promptFor) {
-        kit.hud.say(target === -1 ? `${useWord(input)} to ring the bell` : `${useWord(input)} to light the brazier`, 2.5);
-      }
-      promptFor = target;
-      const need = target === -1 ? BELL_SECONDS : LIGHT_SECONDS;
-      const channeling = target !== -2 && input.held('use');
-      if (channeling) {
-        channel += dt;
-        wantX *= 0.25;
-        wantZ *= 0.25;
-        if (Math.random() < dt * 30) {
-          const tx = target === -1 ? 0 : world.braziers[target].x;
-          const tz = target === -1 ? 0 : world.braziers[target].z;
-          const t = Math.random();
-          particles.emit({ x: lanternAt.x + (tx - lanternAt.x) * t, y: lanternAt.y + (2 - lanternAt.y) * t, z: lanternAt.z + (tz - lanternAt.z) * t, vx: 0, vy: 0.8, vz: 0, life: 0.5, size: 0.14, r: 2, g: 1.2, b: 0.5 });
-        }
-        if (channel >= need) {
-          channel = 0;
-          if (target === -1) {
-            stage = 'toll';
-            tollsDone = 0;
-            tollIn = 0;
-            score += Math.round(200 * pace);
-            kit.hud.say('The bell is waking. Stay close to it until the sixth toll.', 6);
-          } else {
-            light(target);
-          }
-        }
-      } else {
-        channel = Math.max(0, channel - dt * 2);
-      }
-      sound.channel(channeling ? channel / need + 0.01 : 0);
-
-      // Dash.
-      if (dashCharges < maxDash) {
-        dashRefill += dt;
-        if (dashRefill >= DASH_RECHARGE) { dashRefill = 0; dashCharges += 1; sound.play('ready'); }
-      } else {
-        dashRefill = 0;
-      }
-      if (input.pressed('dash') && dashCharges > 0 && dashTimer <= 0) {
-        dashCharges -= 1;
-        dashTimer = DASH_TIME;
-        if (want > 0.2) dashDirection.set(wantX / want, 0, wantZ / want); else dashDirection.set(Math.sin(facing), 0, Math.cos(facing));
-        invulnerable = Math.max(invulnerable, 0.38);
-        channel = 0;
-        sound.play('dash');
-      }
-      if (dashTimer > 0) {
-        dashTimer -= dt;
-        velocity.copy(dashDirection).multiplyScalar(DASH_SPEED);
-        for (let i = 0; i < 3; i += 1) {
-          particles.emit({ x: player.x + (Math.random() - 0.5) * 0.5, y: 0.4 + Math.random() * 1.1, z: player.z + (Math.random() - 0.5) * 0.5, vx: 0, vy: 0.2, vz: 0, life: 0.45, size: 0.3, r: robot.flameColor.r, g: robot.flameColor.g, b: robot.flameColor.b });
-        }
-      } else {
-        const ease = Math.min(1, dt * 12);
-        velocity.x += (wantX * SPEED - velocity.x) * ease;
-        velocity.z += (wantZ * SPEED - velocity.z) * ease;
-      }
-      player.x += velocity.x * dt;
-      player.z += velocity.z * dt;
-      world.resolve(player, RADIUS);
-      const speed = Math.hypot(velocity.x, velocity.z);
-      if (speed > 0.4) {
-        let turn = Math.atan2(velocity.x, velocity.z) - facing;
-        while (turn > Math.PI) turn -= Math.PI * 2;
-        while (turn < -Math.PI) turn += Math.PI * 2;
-        facing += turn * Math.min(1, dt * 12);
-      }
-
-      // Pulse.
-      if (input.pressed('primary')) {
-        if (energy >= PULSE_COST) {
-          energy -= PULSE_COST;
-          flash = kit.reducedMotion ? 0.25 : 1;
-          sound.play('pulse');
-          pulseAt(player.x, player.z, pulseRange);
-        } else {
-          sound.play('empty');
-        }
-      }
-
-      // The stages of the run.
-      if (stage === 'toll') {
-        tollIn -= dt;
-        if (tollIn <= 0) {
-          tollsDone += 1;
-          tollIn = TOLL_GAP;
-          world.toll();
-          sound.play('bell');
-          pulseAt(0, 0, 11);
-          events.shake(0.15);
-          if (tollsDone >= TOLLS) {
-            stage = 'hollow';
-            wisps.summonHollow(0, -HALF + 8, pace > 1 ? 8 : 6);
-            hollowWounds = 0;
-            sound.play('rumble');
-            kit.hud.say('The Hollow has come to the north gate. Pulse it when it is close, and dash clear of its ring.', 7);
-          }
-        }
-      } else if (stage === 'leave') {
-        if (player.z < -HALF - 1.3) {
-          score += Math.round((400 + Math.max(0, 420 - time) * 2 + health * 200) * pace);
-          progress = 1;
-          over = true;
-          sound.play('win');
-          kit.store.set(bestSlot(), Math.max(Math.floor(score), Number(kit.store.get(bestSlot())) || 0));
-          kit.end({
-            won: true,
-            title: 'The garden is lit',
-            reason: 'Six braziers burning, the bell rung, the Hollow broken, and you walked out by the north gate.',
-            results: [{ label: 'Time', value: `${Math.floor(time / 60)}:${String(Math.floor(time % 60)).padStart(2, '0')}` }, { label: 'Braziers lit', value: `${lit} of 6` }, { label: 'Tolls outlasted', value: String(tollsDone) }],
-          });
-          return;
-        }
-      } else if (stage === 'endless') {
-        for (let i = 0; i < world.braziers.length; i += 1) {
-          const b = world.braziers[i];
-          if (!b.lit) continue;
-          burn[i] -= dt;
-          if (burn[i] <= 0) { b.lit = false; lit = world.braziers.filter((x) => x.lit).length; kit.hud.say('A brazier has burned out.', 3); }
-        }
-        score += lit * dt * 12 * pace;
-      }
-      spawnIn -= dt;
-      if (spawnIn <= 0) spawn();
-      wisps.update(dt, clock, player.x, player.z, pace, damage, events);
-
-      // Progress never goes down.
-      let now = 0;
-      if (endless) now = 1 - Math.exp(-time / 240);
-      else if (stage === 'kindle') now = (lit / total) * 0.6;
-      else if (stage === 'bell') now = 0.6;
-      else if (stage === 'toll') now = 0.62 + (tollsDone / TOLLS) * 0.13;
-      else if (stage === 'hollow') now = 0.75 + Math.min(1, hollowWounds / Math.max(1, wisps.hollow.maxHp)) * 0.15;
-      else now = 0.9 + Math.min(0.09, (Math.max(0, -player.z - 20) / (HALF - 20)) * 0.09);
-      progress = Math.max(progress, now);
-
-      placeCamera(dt, false);
-      animate(dt, Math.min(1, speed / SPEED), channeling);
-
-      // Sound and the HUD.
-      let danger = 0;
-      if (wisps.hollow.active && !wisps.hollow.dying) danger = Math.max(0, 1 - Math.hypot(wisps.hollow.x - player.x, wisps.hollow.z - player.z) / 18);
-      sound.update(dt, { warmth: world.warmth, speed: Math.min(1, speed / SPEED), fire: nearestFire(), danger });
-
-      const hud = kit.hud;
-      if (stage === 'kindle') hud.objective(`Light the braziers: ${lit} of ${total}`);
-      else if (stage === 'bell') hud.objective('Ring the bell at the centre of the garden');
-      else if (stage === 'toll') hud.objective(`Stay by the bell: toll ${tollsDone} of ${TOLLS}`);
-      else if (stage === 'hollow') hud.objective('Drive off the Hollow at the north gate');
-      else if (stage === 'leave') hud.objective('Leave through the north gate');
-      else hud.objective(`Keep the braziers burning: ${lit} alight`);
-      hud.meter('health', 'Casing', health);
-      hud.meter('pulse', 'Pulse', energy);
-      hud.meter('hollow', 'The Hollow', wisps.hollow.active && !wisps.hollow.dying ? wisps.hollow.hp / wisps.hollow.maxHp : null);
-      hud.counter('dash', 'Dash', String(dashCharges));
-      hud.counter('lit', 'Braziers', `${lit} / ${total}`);
-      hud.counter('score', 'Score', String(Math.floor(score)));
-
-      const markers: Marker[] = [];
-      if (stage === 'kindle' || stage === 'endless') {
-        for (const b of world.braziers) if (!b.lit) markers.push({ x: b.x, y: 3.2, z: b.z, color: 'rgba(255, 176, 87, 0.95)' });
-      } else if (stage === 'bell' || stage === 'toll') {
-        markers.push({ x: 0, y: 7.6, z: 0, color: 'rgba(255, 224, 150, 0.95)', urgent: stage === 'bell' });
-      } else if (stage === 'hollow') {
-        markers.push({ x: wisps.hollow.x, y: 7.5, z: wisps.hollow.z, color: 'rgba(190, 150, 255, 0.95)', urgent: true });
-      } else {
-        markers.push({ x: 0, y: 5, z: -HALF - 1, color: 'rgba(170, 205, 255, 0.95)', urgent: true });
-      }
-      let ringAt: { x: number; y: number; z: number; progress: number } | null = null;
-      if (target !== -2 && channel > 0) {
-        ringAt = target === -1
-          ? { x: 0, y: 4, z: 0, progress: channel / BELL_SECONDS }
-          : { x: world.braziers[target].x, y: 3.2, z: world.braziers[target].z, progress: channel / LIGHT_SECONDS };
-      }
-      drawOverlay(hud.canvas, hud.layout(), { camera, markers, playerX: player.x, playerZ: player.z, health, hurt: hurtFlash, channel: ringAt, reducedMotion: kit.reducedMotion, time: clock });
-
-      if (health <= 0 && !over) {
-        over = true;
-        sound.play('lose');
-        sound.channel(0);
-        particles.burst(player.x, 1, player.z, 50, 5, 1.2, 0.4, 2, 0.7, 0.3, 1);
-        kit.store.set(bestSlot(), Math.max(Math.floor(score), Number(kit.store.get(bestSlot())) || 0));
-        const where: Record<Stage, string> = {
-          kindle: 'Your casing failed before every brazier was lit.',
-          bell: 'Your casing failed on the way to the bell.',
-          toll: 'Your casing failed while the bell was still tolling.',
-          hollow: 'The Hollow put your lantern out.',
-          leave: 'Your casing failed within sight of the gate.',
-          endless: 'The night ran longer than your lantern.',
-        };
-        kit.end({
-          won: false,
-          title: 'The dark closed in',
-          reason: where[stage],
-          results: endless
-            ? [{ label: 'Time held', value: `${Math.floor(time / 60)}:${String(Math.floor(time % 60)).padStart(2, '0')}` }, { label: 'Braziers lit', value: String(lit) }]
-            : [{ label: 'Time', value: `${Math.floor(time / 60)}:${String(Math.floor(time % 60)).padStart(2, '0')}` }, { label: 'Braziers lit', value: `${lit} of 6` }, { label: 'Tolls outlasted', value: String(tollsDone) }],
-        });
-      }
+      show(dt);
+      hud(dt);
+      if (mode === 'thrown' && since > THROWN_SECONDS) finish();
+      if (mode === 'lasted' && since > LASTED_SECONDS) finish();
     },
-    idle(dt: number) {
-      // Title and end screens: the garden stays alive and the camera circles.
-      // No circling after a win: the robot is in the gateway and the camera would pass through its walls.
-      if (!(over && progress >= 1)) camYaw += dt * (started ? 0.12 : 0.07);
-      hurtFlash = Math.max(0, hurtFlash - dt * 2.5);
-      velocity.set(0, 0, 0);
-      dashTimer = 0;
-      placeCamera(dt, false);
-      animate(dt, 0, false);
-      wisps.hover(clock);
-      sound.update(dt, { warmth: world.warmth, speed: 0, fire: nearestFire(), danger: 0 });
-      sound.channel(0);
-      clearOverlay(kit.hud.canvas);
+    idle(dt) {
+      // Back on the title the demo ride starts over; after a round, the last moment carries on behind the end screen.
+      if (!ended && mode !== 'title') toTitle();
+      show(dt);
+      if (mode === 'lasted' && !kit.reducedMotion && Math.random() < dt * 3) scraps.burst((Math.random() - 0.5) * 7, 7, -1, { count: 8, speed: 2, up: 1, size: 0.2, life: 3, fall: 2.4, colours: PARTY });
     },
     snapshot() {
       return {
-        score: Math.max(0, Math.floor(score)),
-        progress,
-        health,
-        stats: { dashCharges: maxDash, pulseRange, hitsToFall: Math.round(1 / damage), moveSpeed: SPEED },
+        score: ride.score,
+        progress: ride.progress,
+        health: ride.grip,
+        stats: {
+          speed: Math.round(ride.speed * 10) / 10,
+          lean: Math.round(ride.lean * 100) / 100,
+          side: Math.round(ride.x * 100) / 100,
+          height: Math.round(ride.height * 100) / 100,
+          pull: Math.round(ride.pullSide * ride.pullCharge * 100) / 100,
+          combo: ride.combo,
+          moons: ride.moons,
+          tricks: ride.tricks,
+        },
       };
     },
   };
-  camYaw = 0.5;
-  placeCamera(0, true);
-  return game;
+
+  function toTitle(): void {
+    mode = 'title';
+    ride = new Ride(1);
+    roll = distanceAt(0);
+    show(0, true);
+  }
 }
 
 export const gameDefinition: GameDefinition = {
-  title: 'Lamplight',
-  tagline: 'Light the garden. Wake the bell. Leave by the gate.',
-  briefing: 'The old garden has gone dark, and something lives in the dark. Roll between the six braziers and light each one, ring the bell at the centre, then drive off what guards the north gate.',
-  theme: { accent: '#ffb057', ink: '#f3ead8', surface: '#0a0f1a' },
-  actions: { primary: 'Pulse', dash: 'Dash', use: 'Light' },
-  options: [
-    { id: 'difficulty', label: 'Difficulty', choices: [{ id: 'standard', label: 'Standard' }, { id: 'hard', label: 'Hard' }] },
-    { id: 'mode', label: 'Mode', choices: [{ id: 'vigil', label: 'Vigil' }, { id: 'endless', label: 'Endless night' }] },
-  ],
+  title: 'Rug Rodeo',
+  tagline: 'Your rug. His hands. Thirty seconds.',
+  briefing: 'A butler wants his rug back, and you are sitting on it. Lean left and right to stay on, hop when he yanks, and grab paper moons for points.',
+  theme: { accent: '#ffd23f', ink: '#fff4d6', surface: '#2a0f2b' },
+  actions: { jump: 'Hop' },
   setup,
 };
